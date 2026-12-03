@@ -1,6 +1,6 @@
 # FreeMarket City · схема счетов Ledger и обязательств (до M1)
 
-Статус: **утверждённый blueprint Фазы 0 (`FMC-D-016`, уточнено `FMC-D-017`)**.
+Статус: **утверждённый blueprint Фазы 0 (`FMC-D-016`, уточнено `FMC-D-017`, `FMC-D-019`)**.
 Фиксирует точную структуру двойной записи, счетов сущностей, налоговых
 обязательств без отрицательного баланса и задел комплаенса до первой миграции
 в Миссии M1.
@@ -85,13 +85,37 @@
 
 ## 5. Задел в таблице `users` под Фазу 5 и стратегия перехода с `test-Bucks`
 
-### Поля комплаенса (добавляются в M1 как nullable/default)
+### Поля комплаенса и гео-гейта (добавляются в M1)
 
-Чтобы не переписывать таблицу пользователей в Фазе 5:
-- `country_code CHAR(2) NULL` (для будущего гео-комплаенса);
+Чтобы не переписывать таблицу пользователей в Фазе 5 и сразу закрыть российский
+контур (`FMC-D-019`):
+- `country_code CHAR(2) NOT NULL` — страна регистрации по IP; при неопределённой
+  стране регистрация отклоняется (fail-closed);
+- `country_source TEXT NOT NULL DEFAULT 'ip'` (`ip | kyc | self_declared`);
+- `kyc_country_code CHAR(2) NULL` — страна проживания по KYC; при расхождении с
+  `country_code` вывод переводится в отложенную полосу до ручного разбора;
+- `geo_checked_at TIMESTAMPTZ NOT NULL DEFAULT now()` — время последней гео-проверки;
 - `kyc_tier SMALLINT NOT NULL DEFAULT 0` (`0` = без KYC / лимиты Soft Launch);
 - `withdrawal_frozen BOOLEAN NOT NULL DEFAULT FALSE` (оперативный флаг `Trust & Safety`);
 - `risk_score SMALLINT NOT NULL DEFAULT 0` (базовый антифрод-индекс).
+
+### Таблица гео-ограничений `geo_restrictions` (с M1)
+
+| Поле | Тип | Назначение |
+|---|---|---|
+| `country_code` | `CHAR(2) PRIMARY KEY` | ISO 3166-1 alpha-2 |
+| `policy` | `TEXT NOT NULL` | `block_all` — запрещены регистрация, сессия и любые денежные операции |
+| `reason` | `TEXT NOT NULL` | ссылка на решение (`FMC-D-019`) |
+| `effective_from` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | дата вступления в силу |
+| `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | последнее изменение |
+
+- На старте одна строка: `RU` / `block_all` / `FMC-D-019`. Другие юрисдикции
+  добавляются отдельными решениями владельца.
+- Проверка выполняется при регистрации, при выдаче и обновлении сессии и внутри
+  транзакции любой денежной операции; отказ — `403 geo_restricted` с записью в
+  аудит-лог (`docs/architecture/AUTH-AND-TMA.md` §3).
+- Строки `geo_restrictions` меняет только `Trust & Safety` с записью в аудит-лог;
+  исполнители и ИИ-агенты таблицу не меняют.
 
 ### Переход `test-Bucks` (Волны 0–2) → Real `USDT` (Фаза 5)
 
