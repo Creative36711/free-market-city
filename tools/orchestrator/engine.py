@@ -103,7 +103,20 @@ class OrchestratorEngine:
 
     def _get_free_pool(self) -> list[str]:
         if self._free_pool is None:
-            self._free_pool = self.client.fetch_free_models()
+            raw = self.client.fetch_free_models()
+            pref = [
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "baidu/ernie-5.5-flash-preview:free",
+                "google/gemma-4-31b-it:free",
+                "nvidia/nemotron-3.5-lightning:free",
+                "recursive/flint-v1.1:free",
+                "google/gemma-4-26b-a4b-it:free",
+                "particle-ai/particle-1:free",
+            ]
+            ordered = [m for m in pref if m in raw] + [
+                m for m in raw if m not in pref and "1.7b" not in m
+            ]
+            self._free_pool = ordered or raw
         return self._free_pool
 
     def _pick_models_for_role(
@@ -290,7 +303,7 @@ class OrchestratorEngine:
                         # future-card-ready: verify primary executable binary is installed on host
                         prog = cmd.split()[0]
                         if prog in {"python", "python3"}:
-                            found = shutil.which("python3") or shutil.which("python")
+                            found = sys.executable
                         else:
                             found = shutil.which(prog)
                         if found:

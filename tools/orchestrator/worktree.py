@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -39,14 +41,36 @@ def path_matches_allowed(rel_path: str, allowed_patterns: Sequence[str]) -> bool
     return False
 
 
+def _normalize_python_cmd(cmd: str | Sequence[str]) -> str | Sequence[str]:
+    """Map `python3` to sys.executable on Windows where Microsoft Store alias breaks rc=9009."""
+    if os.name != "nt":
+        return cmd
+    w3 = shutil.which("python3") or ""
+    is_real_py3 = bool(w3) and "WindowsApps" not in w3
+    if is_real_py3:
+        return cmd
+    py = sys.executable
+    if isinstance(cmd, str):
+        if cmd == "python3":
+            return f'"{py}"'
+        if cmd.startswith("python3 "):
+            return f'"{py}" ' + cmd[len("python3 ") :]
+        return cmd
+    seq = list(cmd)
+    if seq and seq[0] == "python3":
+        seq[0] = py
+    return seq
+
+
 def run_cmd(
     cmd: str | Sequence[str],
     cwd: Path,
     timeout_sec: int = 300,
 ) -> tuple[int, str]:
-    shell = isinstance(cmd, str)
+    norm_cmd = _normalize_python_cmd(cmd)
+    shell = isinstance(norm_cmd, str)
     res = subprocess.run(
-        cmd,
+        norm_cmd,
         cwd=str(cwd),
         shell=shell,
         capture_output=True,
