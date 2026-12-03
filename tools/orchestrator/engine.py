@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from dataclasses import dataclass
@@ -38,8 +39,9 @@ from prompts import (  # noqa: E402
     build_reviewer_plan_prompts,
     build_reviewer_rehearsal_fix_prompts,
     read_context_files,
+    read_existing_allowed_files,
 )
-from worktree import WorktreeManager, run_cmd  # noqa: E402
+from worktree import WorktreeManager, normalize_rel_path, run_cmd  # noqa: E402
 
 STATUS_ACCEPTED_WAIT_OWNER = "MISSION_ACCEPTED_WAIT_OWNER"
 STATUS_BLOCKED_WAIT_OWNER = "BLOCKED_WAIT_OWNER"
@@ -75,6 +77,7 @@ class OrchestratorEngine:
         client: OpenRouterClient,
         mode: str = "production",  # "production" | "sync-free"
         budget_cap_usd: float | None = None,
+        daily_cap_usd: float | None = None,
         state_dir: Path | None = None,
         log_fn: Callable[[str], None] = print,
     ) -> None:
@@ -83,17 +86,22 @@ class OrchestratorEngine:
         self.roles_cfg = roles_cfg
         self.client = client
         self.mode = mode
+        guardrails = models_cfg.get("game_runtime", {}).get("budget_guardrails_usd", {})
         self.budget_cap_usd = (
             budget_cap_usd
             if budget_cap_usd is not None
-            else float(
-                models_cfg.get("game_runtime", {})
-                .get("budget_guardrails_usd", {})
-                .get("dev_phase_cap", 15.0)
-            )
+            else float(guardrails.get("dev_phase_cap", 15.0))
+        )
+        env_daily = os.environ.get("DEV_DAILY_CAP_USD", "").strip()
+        self.daily_cap_usd = (
+            daily_cap_usd
+            if daily_cap_usd is not None
+            else float(env_daily) if env_daily else float(guardrails.get("dev_daily_cap", 5.0))
         )
         self.state_dir = state_dir or (self.repo_root / ".artifacts" / "orchestrator")
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        if self.client.ledger.daily_spend_path is None:
+            self.client.ledger.daily_spend_path = self.state_dir / "daily-spend.json"
         self.wt_mgr = WorktreeManager(self.repo_root)
         self.log = log_fn
         self._free_pool: list[str] | None = None
@@ -125,8 +133,9 @@ class OrchestratorEngine:
         tier: str = "standard",
         used_families: set[str] | None = None,
         heavy: bool = False,
-    ) -> tuple[list[str], str]:
-        """Return ordered candidate model IDs and primary family."""
+        routine_card: bool = False,
+    ) -> tuple[list[str], str, str | None, int]:
+        """Return (ordered_models, primary_family, reasoning_effort, max_context_tokens)."""
         used = used_families or set()
         if self.mode == "sync-free":
             pool = self._get_free_pool()
@@ -134,7 +143,7 @@ class OrchestratorEngine:
                 raise RuntimeError("No :free models available on OpenRouter")
             disjoint = [m for m in pool if m.split("/")[0] not in used]
             chosen = disjoint or pool
-            return chosen[:6], chosen[0].split("/")[0]
+            return chosen[:6], chosen[0].split("/")[0], None, 128000
 
         dev_tiers = self.models_cfg["dev_tiers"]
         if role_kind == "reviewer":
@@ -142,7 +151,7 @@ class OrchestratorEngine:
             cands = [cfg["primary"]]
             if cfg.get("fallback"):
                 cands.append(cfg["fallback"])
-            return cands, cfg.get("family", "anthropic")
+            return cands, cfg.get("family", "anthropic"), None, 200000
 
         if role_kind == "arbiter":
             arb_pool = dev_tiers["arbiter"].get(
@@ -151,26 +160,48 @@ class OrchestratorEngine:
             disjoint = [c["model"] for c in arb_pool if c["family"] not in used]
             if not disjoint:
                 disjoint = [c["model"] for c in dev_tiers["arbiter"].get("candidates", [])]
-            return disjoint, disjoint[0].split("/")[0]
+            return disjoint, disjoint[0].split("/")[0], None, 200000
 
         if role_kind == "auditor":
-            cands = [
-                c["model"]
-                for c in dev_tiers["audit_candidates"]
-                if c["family"] not in used
-            ]
-            if not cands:
-                cands = [c["model"] for c in dev_tiers["audit_candidates"]]
-            return cands, cands[0].split("/")[0]
+            cross_map = dev_tiers.get("audit_cross_family", {})
+            if "anthropic" in used:
+                rule = cross_map.get("when_executor_family_in_anthropic", {})
+            elif "google" in used:
+                rule = cross_map.get("when_executor_family_in_google", {})
+            else:
+                rule = cross_map.get("when_executor_family_in_openai_or_deepseek", {})
+
+            ordered: list[str] = []
+            if routine_card and rule.get("routine_primary"):
+                ordered.append(str(rule["routine_primary"]))
+            if rule.get("primary"):
+                ordered.append(str(rule["primary"]))
+            if rule.get("fallback"):
+                ordered.append(str(rule["fallback"]))
+            for c in dev_tiers.get("audit_candidates", []):
+                if c["family"] not in used and c["model"] not in ordered:
+                    if c.get("routine_only") and not routine_card:
+                        continue
+                    ordered.append(str(c["model"]))
+            if not ordered:
+                ordered = [str(c["model"]) for c in dev_tiers.get("audit_candidates", [])]
+            # Filter out any model whose family collides with used if disjoint exists
+            disjoint_only = [m for m in ordered if m.split("/")[0] not in used]
+            final = disjoint_only or ordered
+            return final, final[0].split("/")[0], None, 200000
 
         # Executor
         cfg = dev_tiers[tier]
         cands = [cfg["primary"]]
         if cfg.get("fallback"):
             cands.append(cfg["fallback"])
+        if cfg.get("secondary_fallback"):
+            cands.append(cfg["secondary_fallback"])
         if heavy and cfg.get("escalation_ceiling"):
             cands.insert(0, cfg["escalation_ceiling"])
-        return cands, cfg.get("family", "openai")
+        effort = cfg.get("fallback_reasoning") if heavy else None
+        max_ctx = int(cfg.get("max_context_tokens", 200000))
+        return cands, cfg.get("family", "openai"), effort, max_ctx
 
     def _check_budget(self, mission_id: str) -> RunOutcome | None:
         if self.client.ledger.total_cost_usd >= self.budget_cap_usd:
@@ -179,8 +210,19 @@ class OrchestratorEngine:
                 mission_id=mission_id,
                 cost_usd=self.client.ledger.total_cost_usd,
                 summary=(
-                    f"Budget circuit breaker hit: spent ${self.client.ledger.total_cost_usd:.4f} "
+                    f"Phase/run budget cap hit: spent ${self.client.ledger.total_cost_usd:.4f} "
                     f">= cap ${self.budget_cap_usd:.2f}."
+                ),
+            )
+        daily_spent = self.client.ledger.load_daily_spend()
+        if daily_spent >= self.daily_cap_usd:
+            return RunOutcome(
+                status=STATUS_BLOCKED_WAIT_OWNER,
+                mission_id=mission_id,
+                cost_usd=self.client.ledger.total_cost_usd,
+                summary=(
+                    f"Daily budget cap hit (UTC): spent ${daily_spent:.4f} "
+                    f">= DEV_DAILY_CAP_USD ${self.daily_cap_usd:.2f}."
                 ),
             )
         return None
@@ -209,7 +251,9 @@ class OrchestratorEngine:
             f"# {mid} · {mission.get('title', '')}",
             "",
             f"- **Outcome:** `{status}`",
-            f"- **Total OpenRouter cost:** `${self.client.ledger.total_cost_usd:.4f}`",
+            f"- **Run OpenRouter cost:** `${self.client.ledger.total_cost_usd:.4f}`",
+            f"- **Daily spend (UTC):** `${self.client.ledger.load_daily_spend():.4f}` / `${self.daily_cap_usd:.2f}`",
+            f"- **Cached input tokens:** `{self.client.ledger.total_cached_tokens}`",
             f"- **Reworks:** `{state.get('rework_total', 0)}`",
             f"- **Board:** `{board_path}`",
             "",
@@ -230,7 +274,7 @@ class OrchestratorEngine:
         sys_p, user_p = build_reviewer_plan_prompts(
             self.repo_root, phases_doc, tree_out[:8000], completed_missions
         )
-        models, _ = self._pick_models_for_role("reviewer")
+        models, _, _, _ = self._pick_models_for_role("reviewer")
         res = self.client.invoke(
             role="reviewer_plan",
             role_kind="reviewer",
@@ -251,21 +295,14 @@ class OrchestratorEngine:
     ) -> tuple[bool, dict[str, Any], str]:
         """
         Two-layer B0 Oracle Rehearsal BEFORE issuing K1..Kn:
-        Layer 1: static manifest validation + explicit oracle commands check.
+        Layer 1: strict executable contract & static DAG validation.
         Layer 2: executable environment/precondition checks on current main.
         """
         mid = str(mission.get("id", "M"))
         for loop in range(1, 4):
-            # Layer 1
-            errs, _ = validate_mission(mission, self.models_cfg, self.roles_cfg)
-            for c in mission.get("cards", []):
-                if c.get("kind", "executor") == "executor" and not c.get("oracle"):
-                    role_def = self.roles_cfg.get("roles", {}).get(c.get("role", ""), {})
-                    if role_def.get("min_commands"):
-                        c["oracle"] = list(role_def["min_commands"])
-                    else:
-                        errs.append(f"card '{c.get('id')}' missing executable 'oracle' command(s)")
-
+            errs, _ = validate_mission(
+                mission, self.models_cfg, self.roles_cfg, enforce_executable_contract=True
+            )
             rehearsal_results: list[dict[str, Any]] = []
             if errs:
                 rehearsal_results.append(
@@ -273,18 +310,6 @@ class OrchestratorEngine:
                 )
             else:
                 checks = mission.get("rehearsal_checks") or []
-                if not checks:
-                    # Synthesize basic readiness checks from card oracles
-                    for c in mission.get("cards", []):
-                        if c.get("kind", "executor") == "executor" and c.get("oracle"):
-                            checks.append(
-                                {
-                                    "id": f"R-{c['id']}",
-                                    "criterion": (c.get("covers") or ["c1"])[0],
-                                    "command": c["oracle"][0],
-                                    "mode": "future-card-ready",
-                                }
-                            )
                 for chk in checks:
                     cmd = str(chk.get("command", "")).strip()
                     mode = chk.get("mode", "ready-now")
@@ -300,7 +325,6 @@ class OrchestratorEngine:
                             {"id": chk.get("id"), "status": st, "rc": rc, "output": out[-500:]}
                         )
                     else:
-                        # future-card-ready: verify primary executable binary is installed on host
                         prog = cmd.split()[0]
                         if prog in {"python", "python3"}:
                             found = sys.executable
@@ -330,9 +354,8 @@ class OrchestratorEngine:
             if loop == 3:
                 return False, mission, f"B0 blocked after {loop} attempts: {blocked}"
 
-            # Ask Reviewer to resolve or classify physical blocker
             sys_p, user_p = build_reviewer_rehearsal_fix_prompts(mission, rehearsal_results)
-            rev_models, _ = self._pick_models_for_role("reviewer")
+            rev_models, _, _, _ = self._pick_models_for_role("reviewer")
             res = self.client.invoke(
                 role="reviewer_b0_fix",
                 role_kind="reviewer",
@@ -363,7 +386,7 @@ class OrchestratorEngine:
     ) -> tuple[str, str]:
         """Route agent question/proposal/spec_conflict to Reviewer (never Owner unless physical)."""
         sys_p, user_p = build_reviewer_feedback_prompts(mission, card, sender_role, feedback)
-        rev_models, _ = self._pick_models_for_role("reviewer")
+        rev_models, _, _, _ = self._pick_models_for_role("reviewer")
         res = self.client.invoke(
             role="reviewer_feedback",
             role_kind="reviewer",
@@ -371,7 +394,7 @@ class OrchestratorEngine:
             models=rev_models,
             system_prompt=sys_p,
             user_prompt=user_p,
-            prefer_batch=False,  # sync for urgent blocking clarification
+            prefer_batch=False,
         )
         ans = extract_json_payload(res.content)
         state.setdefault("feedback_log", []).append(
@@ -399,6 +422,8 @@ class OrchestratorEngine:
         return resolution, str(ans.get("answer") or "")
 
     def _run_card_oracles(self, cwd: Path, commands: list[str]) -> tuple[bool, list[dict[str, Any]]]:
+        if not commands:
+            return False, [{"command": "(missing)", "rc": 1, "output": "No oracle commands declared"}]
         results: list[dict[str, Any]] = []
         all_ok = True
         for cmd in commands:
@@ -416,6 +441,26 @@ class OrchestratorEngine:
             if p.exists() and p.is_file():
                 paths.append(p)
         return paths
+
+    @staticmethod
+    def _read_requested_files(wt_root: Path, req_paths: list[str]) -> str:
+        chunks: list[str] = []
+        total = 0
+        for raw in req_paths[:10]:
+            try:
+                rel = normalize_rel_path(str(raw))
+            except ValueError:
+                continue
+            p = wt_root / rel
+            if not p.exists() or not p.is_file():
+                chunks.append(f"=== {rel} ===\n(not found)")
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")[:6000]
+            if total + len(txt) > 24000:
+                break
+            chunks.append(f"=== {rel} ===\n{txt}")
+            total += len(txt)
+        return "\n\n".join(chunks)
 
     def _execute_single_executor_card(
         self,
@@ -436,7 +481,6 @@ class OrchestratorEngine:
             cid, {"attempts": 0, "spec_revisions": 0, "status": "In Progress"}
         )
 
-        # Build cacheable context once
         ctx_files = ["AGENTS.md"] + list(card.get("context_files", []))
         role_id = card.get("role", "")
         if role_id in {"ledger_economy_engineer", "economy_security_auditor"}:
@@ -446,6 +490,9 @@ class OrchestratorEngine:
         elif role_id in {"pixijs_world_ui_engineer", "technical_artist"}:
             ctx_files.append("docs/art/STYLE-BRIEF-25D.md")
         context_blob = read_context_files(self.repo_root, list(dict.fromkeys(ctx_files)))
+        existing_scope_blob = read_existing_allowed_files(self.repo_root, card["allowed_paths"])
+        if existing_scope_blob:
+            context_blob = f"{context_blob}\n\n{existing_scope_blob}".strip()
 
         previous_findings: list[dict[str, Any]] = []
         last_oracle_results: list[dict[str, Any]] = []
@@ -458,15 +505,19 @@ class OrchestratorEngine:
             cstate["attempts"] = attempt
             self._save_state(mid, state)
 
-            if self._check_budget(mid):
+            budget_hit = self._check_budget(mid)
+            if budget_hit:
                 self.wt_mgr.cleanup_card_branches(cid, max_attempts)
-                return STATUS_BLOCKED_WAIT_OWNER, "Budget cap exceeded"
+                return STATUS_BLOCKED_WAIT_OWNER, budget_hit.summary
 
             if self.mode == "sync-free":
-                exec_models, exec_family = self._pick_models_for_role("executor", tier="cheap")
+                exec_models, exec_family, exec_effort, exec_max_ctx = self._pick_models_for_role(
+                    "executor", tier="cheap"
+                )
+                cur_tier = base_tier
             else:
                 cur_tier, _, _ = resolve_escalated_tier(base_tier, attempt, self.models_cfg)
-                exec_models, exec_family = self._pick_models_for_role(
+                exec_models, exec_family, exec_effort, exec_max_ctx = self._pick_models_for_role(
                     "executor", tier=cur_tier, heavy=(attempt == 3 and bool(arbiter_directive))
                 )
 
@@ -477,11 +528,12 @@ class OrchestratorEngine:
                 oracle_passed = False
                 oracle_results: list[dict[str, Any]] = []
                 diff_text = ""
+                requested_files_blob = ""
                 feedback_hops = 0
+                read_hops = 0
 
-                # Inner loop: up to internal_repairs + up to 2 Reviewer feedback hops
                 inner_step = 0
-                max_inner = 1 + internal_repairs + 2
+                max_inner = 1 + internal_repairs + 4
                 while inner_step < max_inner:
                     inner_step += 1
                     sys_p, user_p = build_executor_prompts(
@@ -489,9 +541,11 @@ class OrchestratorEngine:
                         card=card,
                         context_blob=context_blob,
                         attempt=attempt,
+                        max_context_tokens=exec_max_ctx,
                         prior_feedback=prior_feedback,
                         blocking_findings=previous_findings or None,
                         arbiter_directive=arbiter_directive,
+                        requested_files_blob=requested_files_blob,
                         allow_dispute=(attempt >= 2 and bool(previous_findings)),
                     )
                     res = self.client.invoke(
@@ -502,8 +556,17 @@ class OrchestratorEngine:
                         system_prompt=sys_p,
                         user_prompt=user_p,
                         prefer_batch=False,
+                        reasoning_effort=exec_effort,
                     )
                     payload = extract_json_payload(res.content)
+
+                    # Read-only repo inspection hop (up to 2)
+                    if payload.get("status") == "need_files" and read_hops < 2:
+                        read_hops += 1
+                        requested_files_blob = self._read_requested_files(
+                            wt.path, payload.get("read_paths") or []
+                        )
+                        continue
 
                     # Optional feedback -> Reviewer
                     fb = payload.get("feedback")
@@ -527,7 +590,7 @@ class OrchestratorEngine:
                         _, st_diff = self.wt_mgr.diff_and_status(wt)
                         aud_fam_prev = cstate.get("last_auditor_family", "")
                         if self.mode == "sync-free":
-                            arb_models, arb_fam = self._pick_models_for_role(
+                            arb_models, arb_fam, _, _ = self._pick_models_for_role(
                                 "arbiter", used_families={exec_family, aud_fam_prev}
                             )
                         else:
@@ -558,6 +621,10 @@ class OrchestratorEngine:
                         if verdict == "UPHOLD_EXECUTOR":
                             if payload.get("files"):
                                 self.wt_mgr.apply_files(wt, payload["files"], card["allowed_paths"])
+                            _, st_diff_check = self.wt_mgr.diff_and_status(wt)
+                            if not st_diff_check.strip():
+                                prior_feedback = "Empty diff cannot be upheld."
+                                continue
                             ok, oracle_results = self._run_card_oracles(wt.path, card["oracle"])
                             if not ok:
                                 prior_feedback = f"Oracle failed after UPHOLD_EXECUTOR: {oracle_results}"
@@ -581,7 +648,6 @@ class OrchestratorEngine:
                                 return STATUS_BLOCKED_WAIT_OWNER, ans_text
                             prior_feedback = f"Reviewer resolved BAD_SPEC: {ans_text}"
                             continue
-                        # UPHOLD_AUDITOR
                         arbiter_directive = str(arb_json.get("directive") or arb_json.get("reason") or "")
                         prior_feedback = f"Arbiter upheld Auditor. Exact directive: {arbiter_directive}"
                         continue
@@ -589,6 +655,21 @@ class OrchestratorEngine:
                     files = payload.get("files") or []
                     if files:
                         self.wt_mgr.apply_files(wt, files, card["allowed_paths"])
+
+                    _, diff_text = self.wt_mgr.diff_and_status(wt)
+                    if not diff_text.strip():
+                        oracle_passed = False
+                        oracle_results = [
+                            {
+                                "command": "(empty-diff-guard)",
+                                "rc": 1,
+                                "output": "Executor produced zero file changes against base_sha.",
+                            }
+                        ]
+                        prior_feedback = "Empty diff: you MUST output concrete files inside allowed_paths."
+                        if inner_step > internal_repairs + feedback_hops + read_hops:
+                            break
+                        continue
 
                     oracle_passed, oracle_results = self._run_card_oracles(wt.path, card["oracle"])
                     _, diff_text = self.wt_mgr.diff_and_status(wt)
@@ -599,7 +680,7 @@ class OrchestratorEngine:
                         f"Local oracle failed. Fix and return valid files JSON.\n"
                         f"{json.dumps(oracle_results, ensure_ascii=False)[-2000:]}"
                     )
-                    if inner_step > internal_repairs + feedback_hops:
+                    if inner_step > internal_repairs + feedback_hops + read_hops:
                         break
 
                 if not oracle_passed:
@@ -608,7 +689,7 @@ class OrchestratorEngine:
                         {
                             "id": f"ORACLE-A{attempt}",
                             "file": "(oracle)",
-                            "symptom": "Local oracle failed",
+                            "symptom": "Local oracle or non-empty diff guard failed",
                             "failing_check": str(oracle_results[-1].get("command", "")) if oracle_results else "",
                             "required_fix": str(oracle_results[-1].get("output", ""))[-600:] if oracle_results else "",
                         }
@@ -616,9 +697,11 @@ class OrchestratorEngine:
                     state["rework_total"] = state.get("rework_total", 0) + 1
                     continue
 
-                # Cross-family Auditor
-                aud_models, aud_family = self._pick_models_for_role(
-                    "auditor", used_families={exec_family}
+                # Cross-family Auditor (honors audit_cross_family matrix!)
+                aud_models, aud_family, _, aud_max_ctx = self._pick_models_for_role(
+                    "auditor",
+                    used_families={exec_family},
+                    routine_card=(cur_tier == "cheap"),
                 )
                 cstate["last_auditor_family"] = aud_family
                 visual_paths = self._collect_visual_paths(wt.path, card)
@@ -628,6 +711,7 @@ class OrchestratorEngine:
                     diff_text=diff_text,
                     oracle_results=oracle_results,
                     attempt=attempt,
+                    max_context_tokens=aud_max_ctx,
                     previous_blocking_findings=previous_findings if attempt >= 2 else None,
                     has_images=bool(visual_paths),
                 )
@@ -656,7 +740,6 @@ class OrchestratorEngine:
                     cstate["status"] = "BLOCKED_WAIT_OWNER"
                     return STATUS_BLOCKED_WAIT_OWNER, f"Auditor requested Owner on {cid}"
 
-                # Empty blocking_findings on rework -> forced PASS (anti-ping-pong rule)
                 if verdict == "pass" or (verdict == "rework" and not findings):
                     sha = self.wt_mgr.commit_and_merge(wt, f"{cid}: verified (attempt {attempt})")
                     self.wt_mgr.cleanup_card_branches(cid, max_attempts)
@@ -666,7 +749,7 @@ class OrchestratorEngine:
                     self.log(f"[{cid}] PASS & merged ({sha[:8]})")
                     return "Done", sha
 
-                # REWORK with non-empty blocking_findings: preserve candidate state on branch for next attempt
+                # REWORK with non-empty blocking_findings: preserve candidate state for attempt+1
                 self.wt_mgr.commit_wip(wt, f"wip({cid}): attempt {attempt} before rework")
                 prev_branch = wt.branch
                 previous_findings = findings
@@ -680,7 +763,6 @@ class OrchestratorEngine:
                         f"Mission rework circuit breaker triggered (rework_total={state['rework_total']})",
                     )
 
-                # Before Attempt 3, let Reviewer check if spec revision is needed (<=1 per card)
                 if attempt == 2 and cstate.get("spec_revisions", 0) == 0:
                     res_type, ans_text = self._resolve_feedback_with_reviewer(
                         mission,
@@ -724,20 +806,23 @@ class OrchestratorEngine:
         """Run milestone/integration audit cards (e.g. A0, A1, A2) on current repo."""
         cid = str(card["id"])
         cstate = state["card_outcomes"].setdefault(cid, {"attempts": 1, "status": "In Progress"})
+        oracle_cmds = [str(x).strip() for x in (card.get("oracle") or []) if str(x).strip()]
+        if not oracle_cmds:
+            cstate["status"] = "BLOCKED_WAIT_OWNER"
+            return STATUS_BLOCKED_WAIT_OWNER, f"Audit card {cid} missing executable oracle commands"
+
+        ok, oracle_results = self._run_card_oracles(self.repo_root, oracle_cmds)
+        if not ok:
+            cstate["status"] = "BLOCKED_WAIT_OWNER"
+            return STATUS_BLOCKED_WAIT_OWNER, f"Audit card {cid} oracle failed: {oracle_results}"
+
         dep_families = {
             resolve_card_routing(c, self.models_cfg)["executor_family"]
             for c in mission["cards"]
             if c.get("id") in set(card.get("depends_on", []))
             and c.get("kind", "executor") == "executor"
         }
-        aud_models, _ = self._pick_models_for_role("auditor", used_families=dep_families)
-        oracle_cmds = card.get("oracle") or mission.get("final_oracle") or []
-        ok, oracle_results = (
-            self._run_card_oracles(self.repo_root, oracle_cmds) if oracle_cmds else (True, [])
-        )
-        if not ok:
-            cstate["status"] = "BLOCKED_WAIT_OWNER"
-            return STATUS_BLOCKED_WAIT_OWNER, f"Audit card {cid} oracle failed: {oracle_results}"
+        aud_models, _, _, aud_max_ctx = self._pick_models_for_role("auditor", used_families=dep_families)
         _, diff_text = run_cmd(["git", "log", "-n", "5", "--stat"], self.repo_root)
         visual_paths = self._collect_visual_paths(self.repo_root, card)
         aud_sys, aud_usr = build_auditor_prompts(
@@ -746,6 +831,7 @@ class OrchestratorEngine:
             diff_text=diff_text,
             oracle_results=oracle_results,
             attempt=1,
+            max_context_tokens=aud_max_ctx,
             has_images=bool(visual_paths),
         )
         res = self.client.invoke(
@@ -782,6 +868,10 @@ class OrchestratorEngine:
         mid = str(mission.get("id", "M-AUTO"))
         mission["status"] = "Ready"
 
+        budget_hit = self._check_budget(mid)
+        if budget_hit:
+            return budget_hit
+
         state: dict[str, Any] = {
             "mission_id": mid,
             "mission": mission,
@@ -806,7 +896,6 @@ class OrchestratorEngine:
         state["b0_passed"] = True
         self._save_state(mid, state)
 
-        # DAG execution loop (sequentially safe across shared Docker stack; respects depends_on)
         cards_by_id = {str(c["id"]): c for c in mission["cards"]}
         while True:
             pending = [c for c in mission["cards"] if c.get("status") != "Done"]
@@ -845,11 +934,20 @@ class OrchestratorEngine:
                     report_path=rep,
                 )
 
-        # Final G2 oracle on integrated repo
-        final_cmds = mission.get("final_oracle") or []
-        g2_ok, g2_results = (
-            self._run_card_oracles(self.repo_root, final_cmds) if final_cmds else (True, [])
-        )
+        # Final G2 oracle on integrated repo — MUST be non-empty!
+        final_cmds = [str(x).strip() for x in (mission.get("final_oracle") or []) if str(x).strip()]
+        if not final_cmds:
+            msg = f"[{mid}] Mission missing non-empty final_oracle commands"
+            rep = self._write_owner_report(mission, STATUS_BLOCKED_WAIT_OWNER, msg, state)
+            return RunOutcome(
+                status=STATUS_BLOCKED_WAIT_OWNER,
+                mission_id=mid,
+                cost_usd=self.client.ledger.total_cost_usd,
+                summary=msg,
+                report_path=rep,
+            )
+
+        g2_ok, g2_results = self._run_card_oracles(self.repo_root, final_cmds)
         if not g2_ok:
             msg = f"[{mid}] Final G2 oracle failed: {g2_results}"
             rep = self._write_owner_report(mission, STATUS_BLOCKED_WAIT_OWNER, msg, state)
@@ -861,14 +959,13 @@ class OrchestratorEngine:
                 report_path=rep,
             )
 
-        # Reviewer Final Acceptance
         rev_sys, rev_usr = build_reviewer_final_prompts(
             mission=mission,
             card_outcomes=[{"id": k, **v} for k, v in state["card_outcomes"].items()],
             g2_results=g2_results,
             total_cost_usd=self.client.ledger.total_cost_usd,
         )
-        rev_models, _ = self._pick_models_for_role("reviewer")
+        rev_models, _, _, _ = self._pick_models_for_role("reviewer")
         rev_res = self.client.invoke(
             role="reviewer_final",
             role_kind="reviewer",

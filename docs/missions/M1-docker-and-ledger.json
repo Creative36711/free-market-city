@@ -2,14 +2,60 @@
   "id": "M1",
   "title": "Docker-стек и Ledger-ядро",
   "status": "Draft",
-  "criterion_version": 1,
+  "criterion_version": 2,
   "criteria": {
-    "c1": "Docker Compose (PostgreSQL 16 + Redis) + idempotent DB migrations",
+    "c1": "Docker Compose (PostgreSQL 16 + Redis) + idempotent DB migrations + regions(parent_id, tier)",
     "c2": "Pure integer 5% (2%/3%/referral) math & conservation invariant in packages/domain",
-    "c3": "ACID double-entry ledger (append-only & SUM(delta)=0 DB triggers, request_hash conflict 409, reconcile_ledger, concurrency tests)",
+    "c3": "ACID double-entry ledger (append-only, SUM(delta)=0 DEFERRABLE trigger, DB cached_balance trigger, request_hash conflict 409, reconcile_ledger, concurrency tests)",
     "c4": "apps/api Bearer dev-auth + apps/web shell showing Vault/Pocket",
     "c5": "B0 oracle rehearsal, worker stub healthcheck, and orchestrator/typecheck pass"
   },
+  "rehearsal_checks": [
+    {
+      "id": "R1-docker",
+      "criterion": "c1",
+      "command": "docker ps",
+      "mode": "ready-now",
+      "negative_case": "Stopped Docker daemon returns rc != 0 before K1 starts"
+    },
+    {
+      "id": "R2-node",
+      "criterion": "c4",
+      "command": "node -v",
+      "mode": "ready-now",
+      "negative_case": "Missing Node.js blocks TS workspace"
+    },
+    {
+      "id": "R3-pnpm",
+      "criterion": "c1",
+      "command": "pnpm -v",
+      "mode": "ready-now",
+      "negative_case": "Missing pnpm blocks monorepo scripts"
+    },
+    {
+      "id": "R4-orchestrator",
+      "criterion": "c5",
+      "command": "python3 tools/orchestrator/orchestrator.py --check",
+      "mode": "ready-now",
+      "negative_case": "Invalid mission/model config returns rc != 0"
+    },
+    {
+      "id": "R5-db-oracle-future",
+      "criterion": "c3",
+      "command": "pnpm --filter @fmc/db test",
+      "mode": "future-card-ready",
+      "negative_case": "Missing pnpm CLI fails check"
+    }
+  ],
+  "final_oracle": [
+    "python3 tools/orchestrator/orchestrator.py --check",
+    "docker compose up -d --wait",
+    "pnpm --filter @fmc/db migrate",
+    "pnpm test",
+    "pnpm typecheck",
+    "pnpm build",
+    "git diff --check"
+  ],
   "cards": [
     {
       "id": "B0",
@@ -28,6 +74,15 @@
         "packages/contracts/**",
         "apps/worker/**"
       ],
+      "oracle": [
+        "pnpm install --frozen-lockfile || pnpm install",
+        "docker compose config",
+        "pnpm --filter @fmc/contracts build",
+        "pnpm --filter @fmc/worker test",
+        "pnpm typecheck"
+      ],
+      "negative_case": "Invalid compose.yaml or missing worker healthcheck fails docker compose config / pnpm typecheck",
+      "prompt": "Bootstrap pnpm TypeScript monorepo root (package.json with test/typecheck/build scripts, pnpm-workspace.yaml, tsconfig.base.json), compose.yaml (PostgreSQL 16 + Redis with healthchecks), .env.example, packages/contracts (shared Zod/TS types and error codes including 409 idempotency_key_conflict), and apps/worker healthcheck + test stub.",
       "status": "Queued"
     },
     {
@@ -38,6 +93,13 @@
       "covers": ["c1", "c5"],
       "depends_on": ["B0"],
       "allowed_paths": ["docs/evidence/**"],
+      "oracle": [
+        "docker compose config",
+        "pnpm --filter @fmc/worker test",
+        "pnpm typecheck"
+      ],
+      "negative_case": "Broken workspace scripts or non-deterministic healthcheck fails G1 audit",
+      "prompt": "Audit B0 monorepo bootstrap, compose.yaml healthchecks, contracts, and worker stub before unlocking K1/K3.",
       "status": "Queued"
     },
     {
@@ -50,6 +112,14 @@
       "covers": ["c1", "c2", "c3"],
       "depends_on": ["A0"],
       "allowed_paths": ["packages/domain/**", "packages/db/**"],
+      "oracle": [
+        "docker compose up -d --wait",
+        "pnpm --filter @fmc/db migrate",
+        "pnpm --filter @fmc/domain test",
+        "pnpm --filter @fmc/db test"
+      ],
+      "negative_case": "Negative balance (<0), UPDATE/DELETE on ledger_entries/ledger_postings, unbalanced SUM(delta)!=0 posting, direct UPDATE cached_balance outside posting trigger, or idempotency_key reuse with different request_hash (409) must fail with full rollback",
+      "prompt": "Implement pure integer 5% fee math (2% treasury / 3% admin / 50% referral of admin) in packages/domain (zero HTTP/DB/UI imports) + PostgreSQL migrations & repository in packages/db: regions(id, slug, name, parent_id, tier, center_x, center_y, created_at) with downtown-01 seed, users(withdrawal_frozen, risk_score), auth_identities, ledger_accounts (all 10 account types, CHECK cached_balance >= 0), ledger_entries (idempotency_key UNIQUE, request_hash), ledger_postings, tax_obligations, append-only triggers, DEFERRABLE SUM(delta)=0 trigger, DB AFTER INSERT trigger updating cached_balance (with direct-UPDATE guard), reconcile_ledger(), plus concurrency & negative tests.",
       "status": "Queued"
     },
     {
@@ -62,6 +132,12 @@
       "covers": ["c4"],
       "depends_on": ["K1"],
       "allowed_paths": ["apps/api/**"],
+      "oracle": [
+        "pnpm --filter @fmc/api test",
+        "pnpm --filter @fmc/api build"
+      ],
+      "negative_case": "dev-auth request when NODE_ENV=production or ALLOW_DEV_AUTH!=true must return 403/disabled; transfer exceeding Pocket/Vault balance returns 409/400 without negative balance",
+      "prompt": "Implement Fastify apps/api with /healthz, Bearer access/refresh dev-auth strictly gated behind NODE_ENV!=production and ALLOW_DEV_AUTH=true, Vault/Pocket account provisioning & balance read/transfer endpoints backed by @fmc/db ledger with idempotency_key + request_hash conflict 409, and integration tests.",
       "status": "Queued"
     },
     {
@@ -73,6 +149,12 @@
       "covers": ["c4"],
       "depends_on": ["A0"],
       "allowed_paths": ["apps/web/**"],
+      "oracle": [
+        "pnpm --filter @fmc/web build",
+        "pnpm --filter @fmc/web test"
+      ],
+      "negative_case": "Invalid API payload or TypeScript error fails build/test",
+      "prompt": "Implement minimal Vite + React apps/web shell with EN/RU toggle, dev-auth login button, and live Vault vs Pocket balance + internal transfer panel against apps/api.",
       "status": "Queued"
     },
     {
@@ -83,6 +165,13 @@
       "covers": ["c1", "c2", "c3", "c4"],
       "depends_on": ["K1", "K2"],
       "allowed_paths": ["docs/evidence/**"],
+      "oracle": [
+        "pnpm --filter @fmc/domain test",
+        "pnpm --filter @fmc/db test",
+        "pnpm --filter @fmc/api test"
+      ],
+      "negative_case": "Any missing DB trigger, float arithmetic, or unguarded dev-auth triggers REWORK with blocking_findings",
+      "prompt": "Cross-family security & ledger audit of K1 (domain math, DB triggers, regions, tax_obligations, concurrency) and K2 (dev-auth guard, Bearer tokens, idempotency 409).",
       "status": "Queued"
     },
     {
@@ -93,6 +182,15 @@
       "covers": ["all"],
       "depends_on": ["A0", "K1", "K2", "K3", "A1"],
       "allowed_paths": ["docs/evidence/**"],
+      "oracle": [
+        "docker compose up -d --wait",
+        "pnpm --filter @fmc/db migrate",
+        "pnpm test",
+        "pnpm typecheck",
+        "pnpm build"
+      ],
+      "negative_case": "Clean-state migration or integrated build/test failure triggers REWORK",
+      "prompt": "Final clean-state G2 integration audit across c1..c5 on integrated main.",
       "status": "Queued"
     }
   ]

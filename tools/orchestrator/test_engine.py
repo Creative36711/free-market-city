@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 import sys
@@ -19,7 +20,12 @@ from engine import (  # noqa: E402
     STATUS_BLOCKED_WAIT_OWNER,
     OrchestratorEngine,
 )
-from openrouter import LLMResult, OpenRouterClient  # noqa: E402
+from openrouter import (  # noqa: E402
+    BatchAcceptedExecutionError,
+    BatchSubmitRejectedError,
+    LLMResult,
+    OpenRouterClient,
+)
 from orchestrator import load_json  # noqa: E402
 
 
@@ -79,6 +85,7 @@ class MockClient(OpenRouterClient):
             "user_prompt": user_prompt,
             "image_paths": [str(p) for p in (image_paths or [])],
             "mode": "batch" if use_batch else "sync",
+            "reasoning_effort": reasoning_effort,
         }
         self.calls.append(call_rec)
         content = self.handler(call_rec)
@@ -119,6 +126,7 @@ def test_happy_path_and_batch_vs_vision_routing(models_cfg: dict[str, Any], role
                                 "allowed_paths": ["packages/contracts/**", "apps/worker/**"],
                                 "visual_paths": ["apps/worker/ui.png"],
                                 "oracle": ["python3 -m unittest discover -s packages/contracts"],
+                                "negative_case": "Broken add() fails test_math_ok",
                                 "prompt": "Create math + test + dummy png",
                                 "status": "Queued",
                             }
@@ -184,6 +192,7 @@ def test_b0_blocks_before_executor(models_cfg: dict[str, Any], roles_cfg: dict[s
             "rehearsal_checks": [
                 {"id": "R1", "criterion": "c1", "command": "nonexistent_cli_tool_xyz --v", "mode": "future-card-ready"}
             ],
+            "final_oracle": ["python3 --version"],
             "cards": [
                 {
                     "id": "K1",
@@ -193,6 +202,8 @@ def test_b0_blocks_before_executor(models_cfg: dict[str, Any], roles_cfg: dict[s
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
                     "oracle": ["python3 --version"],
+                    "negative_case": "Missing CLI tool fails B0",
+                    "prompt": "Make worker",
                     "status": "Queued",
                 }
             ],
@@ -230,6 +241,7 @@ def test_feedback_to_reviewer_and_empty_findings_pass(models_cfg: dict[str, Any]
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
                     "oracle": ["python3 -c \"import apps.worker.ok\""],
+                    "negative_case": "Missing module fails import",
                     "prompt": "Make worker ok",
                     "status": "Queued",
                 }
@@ -286,6 +298,7 @@ def test_escalation_claim_freeze_and_3rd_family_arbiter(models_cfg: dict[str, An
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
                     "oracle": ["python3 -c \"import apps.worker.arb\""],
+                    "negative_case": "Missing module fails import",
                     "prompt": "Create apps/worker/arb.py",
                     "status": "Queued",
                 }
@@ -316,9 +329,9 @@ def test_escalation_claim_freeze_and_3rd_family_arbiter(models_cfg: dict[str, An
                     ],
                 }
             if c["role"] == "arbiter":
-                # Attempt 1 auditor = google, Attempt 2 executor = anthropic -> 3rd disjoint family = openai!
-                assert c["models"][0] == "openai/gpt-6.2-sol", f"Got arbiter {c['models']}"
-                assert c["models"][0].split("/")[0] not in {"anthropic", "google"}
+                # Attempt 1 auditor = anthropic (per audit_cross_family vs openai), Attempt 2 executor = anthropic -> 3rd disjoint family = google!
+                assert c["models"][0] == "google/gemini-4-neon", f"Got arbiter {c['models']}"
+                assert c["models"][0].split("/")[0] not in {"anthropic", "openai"}
                 assert c["mode"] == "batch"
                 return {"verdict": "UPHOLD_EXECUTOR", "reason": "Code passes oracle and spec."}
             if c["role"] == "reviewer_final":
@@ -342,6 +355,7 @@ def test_hard_stop_after_3_attempts(models_cfg: dict[str, Any], roles_cfg: dict[
             "status": "Ready",
             "criteria": {"c1": "ok"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 -c \"import apps.worker.fail_mod\""],
             "cards": [
                 {
                     "id": "K1",
@@ -352,6 +366,7 @@ def test_hard_stop_after_3_attempts(models_cfg: dict[str, Any], roles_cfg: dict[
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
                     "oracle": ["python3 -c \"import apps.worker.fail_mod\""],
+                    "negative_case": "Missing module fails import",
                     "prompt": "Create fail_mod",
                     "status": "Queued",
                 }
@@ -397,6 +412,7 @@ def test_scope_violation_rejected(models_cfg: dict[str, Any], roles_cfg: dict[st
             "status": "Ready",
             "criteria": {"c1": "ok"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 --version"],
             "cards": [
                 {
                     "id": "K1",
@@ -406,6 +422,7 @@ def test_scope_violation_rejected(models_cfg: dict[str, Any], roles_cfg: dict[st
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
                     "oracle": ["python3 --version"],
+                    "negative_case": "Out-of-scope write rejected",
                     "prompt": "Write worker",
                     "status": "Queued",
                 }
@@ -427,6 +444,197 @@ def test_scope_violation_rejected(models_cfg: dict[str, Any], roles_cfg: dict[st
         assert not (repo / ".env").exists()
 
 
+def test_empty_final_oracle_and_empty_diff_fail(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> None:
+    """Negative test: empty final_oracle OR empty executor diff can NEVER return MISSION_ACCEPTED_WAIT_OWNER."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+        # Case A: Executor outputs empty files=[] -> must fail empty-diff guard!
+        mission_empty_diff = {
+            "id": "M-EMPTY-DIFF",
+            "title": "Empty diff rejected",
+            "status": "Ready",
+            "criteria": {"c1": "ok"},
+            "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 --version"],
+            "cards": [
+                {
+                    "id": "K1",
+                    "kind": "executor",
+                    "role": "bootstrap_workspace_engineer",
+                    "covers": ["c1"],
+                    "depends_on": [],
+                    "allowed_paths": ["apps/worker/**"],
+                    "oracle": ["python3 --version"],
+                    "negative_case": "Empty diff fails",
+                    "prompt": "Make worker",
+                    "status": "Queued",
+                }
+            ],
+        }
+
+        def handler_empty(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                return {"status": "ready_for_oracle", "files": []}
+            if c["role"] == "reviewer_feedback":
+                return {"resolution": "answer", "answer": "Write files."}
+            raise AssertionError(f"Auditor must not run on empty diff! Got {c['role']}")
+
+        client1 = MockClient(models_cfg, handler_empty)
+        eng1 = OrchestratorEngine(repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client1)
+        out1 = eng1.run_single_mission(mission=mission_empty_diff)
+        assert out1.status == STATUS_BLOCKED_WAIT_OWNER, out1
+
+        # Case B: Missing final_oracle in mission -> B0 static gate must block!
+        mission_no_final = {**mission_empty_diff, "id": "M-NO-FINAL", "final_oracle": []}
+        client2 = MockClient(
+            models_cfg,
+            lambda c: {"resolution": "physical_blocker", "blocker_reason": "No final_oracle"},
+        )
+        eng2 = OrchestratorEngine(repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client2)
+        out2 = eng2.run_single_mission(mission=mission_no_final)
+        assert out2.status == STATUS_BLOCKED_WAIT_OWNER, out2
+        assert not any(c["role"] == "executor" for c in client2.calls)
+
+
+def test_audit_cross_family_and_need_files_and_daily_cap(
+    models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
+) -> None:
+    """Verify audit_cross_family routing, executor read-only need_files hop, and persistent daily cap."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+        (repo / "README.md").write_text("FMC_SECRET_MARKER=42\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "readme"], cwd=repo, check=True, capture_output=True)
+
+        # Check routing matrix explicitly
+        dummy_client = MockClient(models_cfg, lambda c: {})
+        eng_r = OrchestratorEngine(repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=dummy_client)
+        aud_vs_anth, fam1, _, _ = eng_r._pick_models_for_role("auditor", used_families={"anthropic"})
+        assert aud_vs_anth[0] == "google/gemini-4-neon" and fam1 == "google"
+        aud_vs_anth_cheap, _, _, _ = eng_r._pick_models_for_role(
+            "auditor", used_families={"anthropic"}, routine_card=True
+        )
+        assert aud_vs_anth_cheap[0] == "google/gemini-4-hydrogen"
+        aud_vs_google, fam2, _, _ = eng_r._pick_models_for_role("auditor", used_families={"google"})
+        assert aud_vs_google[0] == "anthropic/claude-sonnet-5.5" and fam2 == "anthropic"
+        aud_vs_openai, _, _, _ = eng_r._pick_models_for_role("auditor", used_families={"openai"})
+        assert aud_vs_openai[0] == "anthropic/claude-sonnet-5.5"
+        cheap_models, _, _, cheap_ctx = eng_r._pick_models_for_role("executor", tier="cheap")
+        assert "deepseek/deepseek-v4.1-flash-1017" in cheap_models
+        assert "anthropic/claude-haiku-5.5" in cheap_models
+        assert cheap_ctx == 200000
+        crit_models, _, crit_effort, _ = eng_r._pick_models_for_role("executor", tier="critical", heavy=True)
+        assert crit_models[0] == "openai/gpt-6.2-astra"
+        assert "openai/gpt-6.2-sol" in crit_models
+        assert crit_effort == "high"
+
+        # Check need_files read-only hop + persistent daily cap across engine instances
+        mission = {
+            "id": "M-NEED-FILES",
+            "title": "Read-only inspection + daily cap",
+            "status": "Ready",
+            "criteria": {"c1": "reads README"},
+            "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 -c \"import apps.worker.rf\""],
+            "cards": [
+                {
+                    "id": "K1",
+                    "kind": "executor",
+                    "role": "bootstrap_workspace_engineer",
+                    "covers": ["c1"],
+                    "depends_on": [],
+                    "allowed_paths": ["apps/worker/**"],
+                    "oracle": ["python3 -c \"import apps.worker.rf\""],
+                    "negative_case": "Missing module fails",
+                    "prompt": "Inspect README and write apps/worker/rf.py",
+                    "status": "Queued",
+                }
+            ],
+        }
+        exec_n = {"n": 0}
+
+        def handler(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                exec_n["n"] += 1
+                if exec_n["n"] == 1:
+                    return {"status": "need_files", "read_paths": ["README.md"]}
+                assert "FMC_SECRET_MARKER=42" in c["user_prompt"]
+                return {
+                    "status": "ready_for_oracle",
+                    "files": [{"path": "apps/worker/rf.py", "content": "MARKER = 42\n"}],
+                }
+            if c["role"] == "auditor":
+                return {"verdict": "pass", "blocking_findings": []}
+            if c["role"] == "reviewer_final":
+                return {"verdict": "ACCEPTED", "summary_for_owner": "Done."}
+            raise AssertionError(f"Unexpected {c['role']}")
+
+        client1 = MockClient(models_cfg, handler)
+        eng1 = OrchestratorEngine(
+            repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client1, daily_cap_usd=5.0
+        )
+        out1 = eng1.run_single_mission(mission=copy.deepcopy(mission))
+        assert out1.status == STATUS_ACCEPTED_WAIT_OWNER
+        # Run spent $0.04 across 4 calls; now start fresh engine with daily_cap_usd=0.03 -> MUST block!
+        client2 = MockClient(models_cfg, handler)
+        eng2 = OrchestratorEngine(
+            repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client2, daily_cap_usd=0.03
+        )
+        m2 = copy.deepcopy(mission)
+        m2["id"] = "M-CAP-HIT"
+        out2 = eng2.run_single_mission(mission=m2)
+        assert out2.status == STATUS_BLOCKED_WAIT_OWNER
+        assert "DEV_DAILY_CAP_USD" in out2.summary
+
+
+def test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg: dict[str, Any]) -> None:
+    """Verify Anthropic payloads omit temperature and BatchAcceptedExecutionError does NOT double-spend sync."""
+    client = OpenRouterClient(api_key="test-key", models_cfg=models_cfg)
+    assert not client._supports_temperature("anthropic/claude-opus-5.5")
+    assert not client._supports_temperature("anthropic/claude-sonnet-5.5")
+    assert client._supports_temperature("openai/gpt-6-luna")
+    msgs = client._build_messages("sys", "usr", enable_cache_control=True)
+    assert msgs[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    sync_called = {"n": 0}
+    client._batch_capable_cache = {"anthropic/claude-opus-5.5"}
+    # Case 1: BatchAcceptedExecutionError -> MUST propagate immediately (ZERO sync double-spend!)
+    client.call_batch_single = lambda **kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        BatchAcceptedExecutionError("batch-123", "batch accepted, failed downstream")
+    )
+    client.call_sync = lambda **kw: (  # type: ignore[method-assign]
+        sync_called.__setitem__("n", sync_called["n"] + 1),
+        LLMResult("{}", kw["models"][0], "sync"),
+    )[1]
+    try:
+        client.invoke(
+            role="reviewer",
+            role_kind="reviewer",
+            card_id="C1",
+            models=["anthropic/claude-opus-5.5"],
+            system_prompt="s",
+            user_prompt="u",
+            prefer_batch=True,
+        )
+        raise AssertionError("Expected BatchAcceptedExecutionError")
+    except BatchAcceptedExecutionError as exc:
+        assert exc.batch_id == "batch-123"
+        assert sync_called["n"] == 0
+
+    # Case 2: BatchSubmitRejectedError -> cleanly falls back to call_sync!
+    client.call_batch_single = lambda **kw: (_ for _ in ()).throw(BatchSubmitRejectedError("HTTP 400 rejected"))  # type: ignore[method-assign]
+    res = client.invoke(
+        role="reviewer",
+        role_kind="reviewer",
+        card_id="C2",
+        models=["anthropic/claude-opus-5.5"],
+        system_prompt="s",
+        user_prompt="u",
+        prefer_batch=True,
+    )
+    assert res.mode == "sync" and sync_called["n"] == 1
+
+
 def main() -> int:
     models_cfg = load_json(ORCH_DIR / "models.json")
     roles_cfg = load_json(ORCH_DIR / "roles.json")
@@ -436,7 +644,15 @@ def main() -> int:
     test_escalation_claim_freeze_and_3rd_family_arbiter(models_cfg, roles_cfg)
     test_hard_stop_after_3_attempts(models_cfg, roles_cfg)
     test_scope_violation_rejected(models_cfg, roles_cfg)
-    print("test_engine: PASS (6/6 end-to-end scenarios: 1-mission stop, batch/vision routing, B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, scope guard)")
+    test_empty_final_oracle_and_empty_diff_fail(models_cfg, roles_cfg)
+    test_audit_cross_family_and_need_files_and_daily_cap(models_cfg, roles_cfg)
+    test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg)
+    print(
+        "test_engine: PASS (9/9 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
+        "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
+        "Claude temperature omission + zero-double-spend batch)"
+    )
     return 0
 
 

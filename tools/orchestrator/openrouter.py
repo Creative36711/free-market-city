@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,6 @@ def extract_json_payload(raw: str) -> dict[str, Any]:
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        # Fallback: locate outermost {...}
         start = raw.find("{")
         end = raw.rfind("}")
         if start == -1 or end <= start:
@@ -55,6 +55,33 @@ def _encode_image_part(img_path: Path) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": f"data:image/{ext};base64,{b64}"}}
 
 
+def estimate_tokens(text: str) -> int:
+    """Conservative token estimator (~3 chars per token for code/JSON/Russian mix)."""
+    return max(1, len(text) // 3)
+
+
+def truncate_for_context(text: str, max_tokens: int) -> str:
+    """Keep text comfortably inside max_context_tokens budget."""
+    budget_chars = max(4000, int(max_tokens * 0.65) * 3)
+    if len(text) <= budget_chars:
+        return text
+    head = budget_chars // 2
+    tail = budget_chars - head
+    return text[:head] + "\n...[truncated to respect max_context_tokens]...\n" + text[-tail:]
+
+
+class BatchSubmitRejectedError(RuntimeError):
+    """Raised ONLY when POST /api/v1/batches failed BEFORE a batch_id was created (safe to fallback to sync)."""
+
+
+class BatchAcceptedExecutionError(RuntimeError):
+    """Raised AFTER a batch_id was accepted by OpenRouter (do NOT silently re-run in sync to prevent double billing)."""
+
+    def __init__(self, batch_id: str, message: str) -> None:
+        super().__init__(message)
+        self.batch_id = batch_id
+
+
 @dataclass
 class LLMResult:
     content: str
@@ -64,6 +91,7 @@ class LLMResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+    batch_id: str | None = None
 
 
 @dataclass
@@ -73,18 +101,47 @@ class UsageLedger:
     total_completion_tokens: int = 0
     total_cached_tokens: int = 0
     calls: list[dict[str, Any]] = field(default_factory=list)
+    daily_spend_path: Path | None = None
+
+    def _today_utc(self) -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def load_daily_spend(self) -> float:
+        if not self.daily_spend_path or not self.daily_spend_path.exists():
+            return 0.0
+        try:
+            data = json.loads(self.daily_spend_path.read_text(encoding="utf-8"))
+            return float(data.get(self._today_utc(), 0.0))
+        except Exception:
+            return 0.0
+
+    def _add_daily_spend(self, delta_usd: float) -> None:
+        if not self.daily_spend_path or delta_usd <= 0:
+            return
+        self.daily_spend_path.parent.mkdir(parents=True, exist_ok=True)
+        data: dict[str, float] = {}
+        if self.daily_spend_path.exists():
+            try:
+                data = json.loads(self.daily_spend_path.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        day = self._today_utc()
+        data[day] = round(float(data.get(day, 0.0)) + delta_usd, 6)
+        self.daily_spend_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def record(self, role: str, card_id: str, res: LLMResult) -> None:
         self.total_cost_usd = round(self.total_cost_usd + res.cost_usd, 6)
         self.total_prompt_tokens += res.prompt_tokens
         self.total_completion_tokens += res.completion_tokens
         self.total_cached_tokens += res.cached_tokens
+        self._add_daily_spend(res.cost_usd)
         self.calls.append(
             {
                 "role": role,
                 "card_id": card_id,
                 "model": res.model,
                 "mode": res.mode,
+                "batch_id": res.batch_id,
                 "cost_usd": round(res.cost_usd, 6),
                 "prompt_tokens": res.prompt_tokens,
                 "completion_tokens": res.completion_tokens,
@@ -106,6 +163,7 @@ class OpenRouterClient:
         app_title: str = "free-market-city-orchestrator",
         batch_poll_interval_sec: int = 20,
         batch_max_wait_sec: int = 24 * 3600,
+        daily_spend_path: Path | None = None,
     ) -> None:
         self.api_key = api_key.strip()
         self.models_cfg = models_cfg
@@ -114,7 +172,7 @@ class OpenRouterClient:
         self.batch_poll_interval_sec = batch_poll_interval_sec
         self.batch_max_wait_sec = batch_max_wait_sec
         self._batch_capable_cache: set[str] | None = None
-        self.ledger = UsageLedger()
+        self.ledger = UsageLedger(daily_spend_path=daily_spend_path)
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -178,6 +236,11 @@ class OpenRouterClient:
         return (not capable) or (model in capable)
 
     @staticmethod
+    def _supports_temperature(model: str) -> bool:
+        # Claude 5.5 reasoning/adaptive models reject or ignore sampling temperature
+        return not model.startswith("anthropic/claude-")
+
+    @staticmethod
     def _build_messages(
         system_prompt: str,
         user_prompt: str,
@@ -228,7 +291,7 @@ class OpenRouterClient:
         user_prompt: str,
         image_paths: list[Path] | None = None,
         reasoning_effort: str | None = None,
-        temperature: float = 0.1,
+        temperature: float | None = 0.1,
         timeout_sec: int = 120,
     ) -> LLMResult:
         if not self.api_key:
@@ -241,9 +304,10 @@ class OpenRouterClient:
             )
             payload_obj: dict[str, Any] = {
                 "model": model,
-                "temperature": temperature,
                 "messages": messages,
             }
+            if temperature is not None and self._supports_temperature(model):
+                payload_obj["temperature"] = temperature
             if reasoning_effort:
                 payload_obj["reasoning"] = {"effort": reasoning_effort}
             body = json.dumps(payload_obj).encode("utf-8")
@@ -276,7 +340,6 @@ class OpenRouterClient:
                     txt = e.read().decode("utf-8", "replace")
                     last_err = f"{model} HTTP {e.code}: {txt[:300]}"
                     if e.code == 400 and use_cache_ctrl:
-                        # Retry once without cache_control wrapper
                         use_cache_ctrl = False
                         payload_obj["messages"] = self._build_messages(
                             system_prompt, user_prompt, image_paths=image_paths, enable_cache_control=False
@@ -299,31 +362,27 @@ class OpenRouterClient:
         models: list[str],
         system_prompt: str,
         user_prompt: str,
-        temperature: float = 0.1,
+        temperature: float | None = 0.1,
     ) -> LLMResult:
-        """Submit a 1-item (or small) OpenRouter Batch job and poll until completion."""
+        """Submit a Batch job and poll until completion. Raises BatchSubmitRejectedError before batch_id exists."""
         if not self.api_key:
             raise RuntimeError("OPENROUTER_API_KEY is empty")
         custom_id = f"{role}-{card_id}-{int(time.time())}"
-        last_err = "No batch model succeeded"
+        last_submit_err = "No batch model accepted submit"
 
         for model in models:
+            use_cache_ctrl = model.startswith("anthropic/") or model.startswith("google/")
             messages = self._build_messages(
-                system_prompt, user_prompt, image_paths=None, enable_cache_control=False
+                system_prompt, user_prompt, image_paths=None, enable_cache_control=use_cache_ctrl
             )
+            req_body: dict[str, Any] = {"messages": messages}
+            if temperature is not None and self._supports_temperature(model):
+                req_body["temperature"] = temperature
             submit_body = json.dumps(
                 {
                     "endpoint": "/v1/chat/completions",
                     "model": model,
-                    "requests": [
-                        {
-                            "custom_id": custom_id,
-                            "body": {
-                                "temperature": temperature,
-                                "messages": messages,
-                            },
-                        }
-                    ],
+                    "requests": [{"custom_id": custom_id, "body": req_body}],
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
@@ -336,19 +395,20 @@ class OpenRouterClient:
                     job = json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 txt = e.read().decode("utf-8", "replace")
-                last_err = f"{model} batch submit HTTP {e.code}: {txt[:300]}"
+                last_submit_err = f"{model} batch submit HTTP {e.code}: {txt[:300]}"
                 if e.code in (400, 404, 429, 500, 502, 503):
                     continue
-                raise RuntimeError(last_err) from e
+                raise BatchSubmitRejectedError(last_submit_err) from e
             except (TimeoutError, urllib.error.URLError, OSError) as e:
-                last_err = f"{model} batch submit network error: {e}"
+                last_submit_err = f"{model} batch submit network error: {e}"
                 continue
 
             batch_id = job.get("id") or (job.get("data") or {}).get("id")
             if not batch_id:
-                last_err = f"{model} batch submit missing id: {job}"
+                last_submit_err = f"{model} batch submit missing id: {job}"
                 continue
 
+            # Once batch_id is accepted, NEVER silently fall back to sync (avoids double billing)
             deadline = time.time() + self.batch_max_wait_sec
             while time.time() < deadline:
                 poll_req = urllib.request.Request(
@@ -362,7 +422,6 @@ class OpenRouterClient:
                 if st == "completed":
                     results = data_obj.get("results") or []
                     if not results:
-                        # Fallback paginated endpoint
                         res_req = urllib.request.Request(
                             f"{self.BASE_URL}/batches/{batch_id}/results",
                             headers=self._headers(),
@@ -376,6 +435,8 @@ class OpenRouterClient:
                     cost = float(batch_usage.get("cost") or 0.0)
                     pt = int(batch_usage.get("prompt_tokens") or 0)
                     ct = int(batch_usage.get("completion_tokens") or 0)
+                    details = batch_usage.get("prompt_tokens_details") or {}
+                    cached = int(details.get("cached_tokens") or 0)
                     res = LLMResult(
                         content=content,
                         model=model,
@@ -383,14 +444,23 @@ class OpenRouterClient:
                         cost_usd=cost,
                         prompt_tokens=pt,
                         completion_tokens=ct,
+                        cached_tokens=cached,
+                        batch_id=str(batch_id),
                     )
                     self.ledger.record(role, card_id, res)
                     return res
                 if st in {"failed", "expired", "cancelled"}:
-                    last_err = f"{model} batch {batch_id} ended with status={st}"
-                    break
+                    raise BatchAcceptedExecutionError(
+                        str(batch_id), f"{model} batch {batch_id} ended with status={st}"
+                    )
                 time.sleep(self.batch_poll_interval_sec)
-        raise RuntimeError(f"Batch execution failed ({last_err})")
+
+            raise BatchAcceptedExecutionError(
+                str(batch_id),
+                f"{model} batch {batch_id} still pending past wait window ({self.batch_max_wait_sec}s)",
+            )
+
+        raise BatchSubmitRejectedError(last_submit_err)
 
     def invoke(
         self,
@@ -415,9 +485,12 @@ class OpenRouterClient:
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
                 )
-            except Exception:
-                # Graceful fallback to sync if batch endpoint rejects or times out
-                pass
+            except BatchSubmitRejectedError as exc:
+                # Safe fallback: no batch_id was created, log explicitly and run sync
+                print(
+                    f"[openrouter] batch submit rejected before queue ({exc}); falling back to sync",
+                    flush=True,
+                )
         return self.call_sync(
             role=role,
             card_id=card_id,

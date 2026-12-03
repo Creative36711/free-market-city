@@ -24,7 +24,8 @@
 ## Инварианты
 
 - Суммы только в целых `BIGINT` (`bigint`), `cached_balance >= 0` (`CHECK` в БД для всех игровых/коммерческих счетов).
-- Запрет прямого `UPDATE balance` и append-only защита (`BEFORE UPDATE OR DELETE` триггер на `ledger_entries` и `ledger_postings`).
+- Запрет прямого `UPDATE balance` и append-only защита (`BEFORE UPDATE OR DELETE` триггер на `ledger_entries` и `ledger_postings`), плюс **БД-триггер `AFTER INSERT ON ledger_postings`**, атомарно обновляющий `ledger_accounts.cached_balance` (прямой внешний `UPDATE cached_balance` запрещён триггером).
+- Таблица `regions(id, slug, name, parent_id, tier, center_x, center_y, created_at)` закладывается с M1 (с seed `downtown-01`), чтобы `district_treasury` и `tax_obligations` сразу ссылались на валидный `region_id`.
 - Двойная запись (`SUM(delta) == 0`) проверяется в PostgreSQL `DEFERRABLE` constraint-триггером на каждой проводке и функцией сверки `reconcile_ledger()`.
 - Повтор с тем же `idempotency_key` и тем же `request_hash` возвращает прежний результат без повторного списания; повтор с **другим** `request_hash` → ошибка **`409 idempotency_key_conflict`**.
 - `packages/domain` не импортирует HTTP/UI/DB/Redis SDK.
@@ -34,9 +35,9 @@
 
 | Метка | Наблюдаемый результат | Команда/действие | Negative case |
 |---|---|---|---|
-| c1 | Чистый локальный Docker-контур поднимает PostgreSQL 16 + Redis и прогоняет миграции с нуля | `docker compose up -d --wait && pnpm --filter @fmc/db migrate` | Повторный прогон миграций идемпотентен без ошибок и потери данных |
+| c1 | Чистый локальный Docker-контур поднимает PostgreSQL 16 + Redis и прогоняет миграции с нуля (включая `regions(parent_id, tier)`) | `docker compose up -d --wait && pnpm --filter @fmc/db migrate` | Повторный прогон миграций идемпотентен без ошибок и потери данных |
 | c2 | Целочисленный расчёт комиссии `5%` (`2%/3%/referral`) и закон сохранения суммы работают в `packages/domain` | `pnpm --filter @fmc/domain test` | Отрицательные/нулевые суммы и переполнение отклоняются |
-| c3 | Двойная запись в PostgreSQL (`append-only` и `SUM(delta)=0` триггеры, `request_hash`, `reconcile_ledger()`) выдерживает гонку на последние средства и повтор после таймаута | `pnpm --filter @fmc/db test` (concurrent `Promise.all`, replay, `reconcile_ledger()`) | Нехватка баланса (`< 0`), попытка `UPDATE/DELETE` истории, несбалансированная проводка и конфликт `idempotency_key` с другим payload (`409`) отклоняются с полным rollback |
+| c3 | Двойная запись в PostgreSQL (`append-only`, `SUM(delta)=0`, БД-триггер `cached_balance`, `request_hash`, `reconcile_ledger()`) выдерживает гонку на последние средства и повтор после таймаута | `pnpm --filter @fmc/db test` (concurrent `Promise.all`, replay, `reconcile_ledger()`) | Нехватка баланса (`< 0`), прямой `UPDATE cached_balance`, попытка `UPDATE/DELETE` истории, несбалансированная проводка и конфликт `idempotency_key` с другим payload (`409`) отклоняются с полным rollback |
 | c4 | `apps/api` и `apps/web` поднимают сквозной `dev-auth` (Bearer access/refresh token) + healthcheck с показом `Vault`/`Pocket` | `pnpm --filter @fmc/api test && pnpm --filter @fmc/web build` | В `NODE_ENV=production` запрос `dev-auth` отклонён (`403`/`disabled`) |
 | c5 | Оракул `B0` и шаблонный `apps/worker` проходят статику, healthcheck и `typecheck` | `python3 tools/orchestrator/orchestrator.py --check && pnpm typecheck` | Негативные инварианты в `--self-test` и невалидный контракт/тип завершаются с `rc != 0` |
 
