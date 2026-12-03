@@ -59,6 +59,7 @@ jobs:
       - name: Validate orchestrator, art tools, and mission manifests
         run: |
           python3 tools/orchestrator/orchestrator.py --check
-          python3 -m py_compile tools/orchestrator/orchestrator.py tools/art/cutout-chromakey.py tools/art/blender_iso_template.py
+          python3 -m py_compile tools/orchestrator/*.py tools/art/cutout-chromakey.py tools/art/blender_iso_template.py
+          python3 tools/orchestrator/test_engine.py
           python3 tools/art/cutout-chromakey.py --self-test
           python3 tools/art/blender_iso_template.py --self-test
