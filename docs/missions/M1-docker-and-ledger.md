@@ -14,10 +14,9 @@
 
 - Принятые правила и blueprint-ы:
   - `docs/architecture/TECH-STACK.md` (`FMC-D-005`)
-  - `docs/architecture/LEDGER-BLUEPRINT.md` (`FMC-D-016`, `FMC-D-017`)
-  - `docs/architecture/AUTH-AND-TMA.md` (`FMC-D-008`, `FMC-D-016`)
-  - `docs/process/DECISIONS.md` (`FMC-D-001`…`FMC-D-020`)
-  - `docs/legal/RU-GUARDRAILS.md` (`FMC-D-019`, `FMC-D-020`)
+  - `docs/architecture/LEDGER-BLUEPRINT.md` (`FMC-D-016`, `FMC-D-017`, `FMC-D-019`)
+  - `docs/architecture/AUTH-AND-TMA.md` (`FMC-D-008`, `FMC-D-016`, `FMC-D-019`)
+  - `docs/process/DECISIONS.md` (`FMC-D-001`…`FMC-D-019`)
 - Нужен независимый reviewer: да (`Economy & Security Auditor` + `Integration & Migration Auditor`,
   семейство `google` для изоляции от `deepseek`/`anthropic`/`openai`).
 
@@ -28,7 +27,6 @@
 - Повторная доставка команды с тем же `idempotency_key` возвращает прежний результат без повторного списания.
 - `packages/domain` не импортирует HTTP/UI/DB/Redis SDK.
 - `dev-auth` блокируется при старте, если `NODE_ENV=production` или `ALLOW_DEV_AUTH !== "true"`.
-- Гео-контур: `geo_restrictions` содержит строку `RU`; `users.country_code` заполняется при регистрации, если страна определена; единая функция гео-проверки вызывается при регистрации (политика `block_all`) и внутри транзакции любой денежной команды (в M1 денежных команд нет — покрыто тестами домена).
 
 ## Критерии приёмки
 
@@ -74,8 +72,8 @@ external approval (if needed): не требуется (всё локально,
 См. машиночитаемый манифест `docs/missions/M1-docker-and-ledger.json`:
 - `B0` (`bootstrap_workspace_engineer`) — репетиция оракула и базовый каркас монорепозитория (`compose.yaml`, `pnpm`, `packages/contracts`, `apps/worker`);
 - `A0` (`integration_migration_auditor`, `google`) — независимая проверка оракула `B0` до запуска `K1/K3`;
-- `K1` (`ledger_economy_engineer`) — `packages/domain` + `packages/db` (`ledger_accounts`, `tax_obligations`, `users`/`auth_identities`, `geo_restrictions`, конкурентные тесты);
-- `K2` (`backend_auth_engineer`) — `apps/api` (`Bearer/refresh` + `dev-auth` + гео-контур регистрации + endpoint балансов);
+- `K1` (`ledger_economy_engineer`) — `packages/domain` + `packages/db` (`ledger_accounts`, `tax_obligations`, `users`/`auth_identities`, конкурентные тесты);
+- `K2` (`backend_auth_engineer`) — `apps/api` (`Bearer/refresh` + `dev-auth` + endpoint балансов);
 - `K3` (`pixijs_world_ui_engineer`) — `apps/web` минимальная оболочка входа и отображения `Vault`/`Pocket`;
 - `A1` (`economy_security_auditor`, `google`) — кросс-семейный аудит экономики/безопасности `K1` и `K2`;
 - `A2` (`integration_migration_auditor`, `google`) — финальный сквозной аудит и чистый прогон `G2` по `all` (`c1..c5`).
