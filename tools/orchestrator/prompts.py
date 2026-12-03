@@ -64,12 +64,38 @@ def build_reviewer_plan_prompts(
     phases_doc: str,
     repo_tree_summary: str,
     completed_missions: list[str],
+    roles_cfg: dict[str, Any] | None = None,
+    validation_feedback: str = "",
 ) -> tuple[str, str]:
+    arch_context = read_context_files(
+        repo_root,
+        ["AGENTS.md", "docs/architecture/LEDGER-BLUEPRINT.md", "docs/product/GAME-RULES-BASELINE.md"],
+        max_chars_each=5000,
+    )
+    roles_summary = json.dumps(
+        {
+            rid: {
+                "kind": r.get("kind"),
+                "default_tier": r.get("default_tier"),
+                "allowed_write_globs": r.get("allowed_write_globs"),
+            }
+            for rid, r in (roles_cfg or {}).get("roles", {}).items()
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
     sys_prompt = (
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
-        "You are Reviewer (formerly Warden), autonomous technical & product lead for FreeMarket City. "
-        "Plan STRICTLY ONE next vertical mission (NEVER two), slice it into dependency-ordered executor "
-        "and cross-family audit cards, and define B0 oracle rehearsal checks + non-empty final_oracle before K1..Kn.\n"
+        "You are Reviewer — the SOLE autonomous leader and owner of FreeMarket City's engineering, "
+        "architecture, and product quality. All Executors, Auditors, and the Python runner are your subordinates; "
+        "the human Master (Owner) handles ONLY physical blockers outside the repo (hardware/Docker daemon/credits/secrets/"
+        "real-money approvals) and go/no-go between missions.\n"
+        "IMPORTANT: PHASES.md and any Draft files under docs/missions/ are strictly non-binding rough notes — "
+        "do NOT blindly copy them. YOU decide what single vertical mission to build next, its criteria c1..cn, "
+        "card slicing K1..Kn + cross-family audit cards A*, B0 rehearsal_checks, and final_oracle, and YOU bear "
+        "full accountability for the outcome.\n"
+        "Plan STRICTLY ONE next vertical mission (NEVER two). Every executor card MUST use a valid role from "
+        "Available Roles below, stay within its allowed_write_globs, and declare non-empty prompt, oracle, and negative_case.\n"
         "Return JSON:\n"
         "{\n"
         '  "mission": {\n'
@@ -86,7 +112,7 @@ def build_reviewer_plan_prompts(
         "      {\n"
         '        "id": "K1",\n'
         '        "kind": "executor",\n'
-        '        "role": "...",\n'
+        '        "role": "<role_id from roles.json>",\n'
         '        "tier": "cheap|standard|critical",\n'
         '        "covers": ["c1"],\n'
         '        "depends_on": [],\n'
@@ -99,13 +125,17 @@ def build_reviewer_plan_prompts(
         "    ]\n"
         "  }\n"
         "}\n\n"
-        f"Roadmap (recommendation only):\n{phases_doc[:12000]}"
+        f"Available Roles (roles.json):\n{roles_summary}\n\n"
+        f"Key Project Context:\n{arch_context}\n\n"
+        f"Roadmap (non-binding recommendation only):\n{phases_doc[:10000]}"
     )
-    user_prompt = (
-        f"Completed missions: {completed_missions}\n\n"
-        f"Current repo tree:\n{repo_tree_summary}"
-    )
-    return sys_prompt, user_prompt
+    user_payload: dict[str, Any] = {
+        "completed_missions": completed_missions,
+        "current_repo_tree": repo_tree_summary,
+    }
+    if validation_feedback:
+        user_payload["schema_validation_errors_to_fix"] = validation_feedback
+    return sys_prompt, json.dumps(user_payload, ensure_ascii=False, indent=2)
 
 
 def build_reviewer_feedback_prompts(
@@ -268,19 +298,22 @@ def build_auditor_prompts(
     )
     sys_prompt = (
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
-        "You are an independent cross-family Auditor. Do NOT write code fixes. "
+        "You are an independent cross-family Auditor reporting strictly to Reviewer (project lead). "
+        "Do NOT write code fixes, and NEVER escalate directly to the human Owner/Master — if you believe "
+        "there is a physical blocker or spec problem, return `verdict: \"escalate_reviewer\"` with `feedback` "
+        "so Reviewer decides.\n"
         + claim_freeze_text
         + vision_note
         + "Every `rework` verdict MUST include a non-empty `blocking_findings` list "
         "(empty `blocking_findings` on `rework` is treated by the engine as `pass`).\n"
         "Return JSON:\n"
         "{\n"
-        '  "verdict": "pass | rework | owner",\n'
+        '  "verdict": "pass | rework | escalate_reviewer",\n'
         '  "visual_notes": "if images attached",\n'
         '  "blocking_findings": [\n'
         '    {"id": "F1", "file": "...", "symptom": "...", "failing_check": "...", "required_fix": "..."}\n'
         "  ],\n"
-        '  "feedback": {"kind": "question|proposal", "message": "..."}\n'
+        '  "feedback": {"kind": "question|proposal|physical_blocker_check", "message": "..."}\n'
         "}\n\n"
         f"=== MISSION & CARD SPEC ===\n{card_spec}"
     )
@@ -305,7 +338,9 @@ def build_arbiter_prompts(
 ) -> tuple[str, str]:
     sys_prompt = (
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
-        "You are the External 3rd-Family Arbiter resolving a deadlock between Executor and Auditor.\n"
+        "You are the External 3rd-Family Arbiter resolving a factual code/oracle dispute between "
+        "Executor and Auditor (both subordinates of Reviewer). Reviewer owns all product & spec decisions: "
+        "if the dispute exposes an ambiguous or suboptimal spec, return `BAD_SPEC` so Reviewer resolves it.\n"
         "Return ONLY JSON:\n"
         "{\n"
         '  "verdict": "UPHOLD_EXECUTOR | UPHOLD_AUDITOR | BAD_SPEC",\n'

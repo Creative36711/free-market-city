@@ -30,8 +30,16 @@ def main() -> int:
     ap.add_argument("--repo-root", type=Path, default=ORCH_DIR.parents[1], help="Target git repository root")
     ap.add_argument("--models", type=Path, default=ORCH_DIR / "models.json", help="Path to models.json")
     ap.add_argument("--roles", type=Path, default=ORCH_DIR / "roles.json", help="Path to roles.json")
-    ap.add_argument("--mission", type=Path, help="Explicit mission JSON manifest to run (1 mission cycle)")
-    ap.add_argument("--plan-next", action="store_true", help="Let Reviewer plan strictly 1 next mission and execute it")
+    ap.add_argument(
+        "--mission",
+        type=Path,
+        help="Manual override: run an explicit mission JSON manifest instead of Reviewer --plan-next",
+    )
+    ap.add_argument(
+        "--plan-next",
+        action="store_true",
+        help="Standard Variant A workflow: Reviewer autonomously plans strictly 1 next mission and owns it end-to-end",
+    )
     ap.add_argument(
         "--completed",
         nargs="*",

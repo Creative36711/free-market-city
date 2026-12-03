@@ -22,10 +22,15 @@
    `blocking_findings[]` (`id`, `file`, `symptom`, `failing_check`, `required_fix`).
    Если список пуст, оркестратор принудительно трактует вердикт как `pass`.
 10. При споре `Executor` vs `Auditor` решение передаётся внешнему `Arbiter`
-    3-го семейства моделей. При вопросе/предложении по дизайну/спеке (`feedback`) —
-    передаётся `Reviewer` (не человеку).
-11. Вердикт: `pass`, `rework` или `owner` (только физическая/человеческая граница
-    или `HARD_BLOCKED` после 3 попыток).
+    3-го семейства моделей (только по спору кода/оракула; при проблеме спеки
+    `Arbiter` возвращает `BAD_SPEC` в `Reviewer`). При вопросе/предложении
+    по дизайну/спеке или подозрении на внешний/физический блокер (`feedback` /
+    `escalate_reviewer`) — передаётся **исключительно `Reviewer`** (не напрямую
+    человеку).
+11. Вердикт `Auditor`: `pass`, `rework` или `escalate_reviewer` (`Auditor`
+    подчинён `Reviewer` и никогда не перепрыгивает через него к Владельцу;
+    только `Reviewer` останавливает цикл на Владельца при подтверждённом
+    физическом блокере или после финальной приёмки / `HARD_BLOCKED`).
 
 ## Дополнительно по риску
 
@@ -63,7 +68,7 @@ Covered criteria:
 Blocking findings (id | file | symptom | failing_check | required_fix):
 Feedback to Reviewer (optional question/proposal):
 Not run + reason:
-Verdict: pass | rework | owner
+Verdict: pass | rework | escalate_reviewer
 ```
 
 `Auditor` не чинит найденный дефект в этом же проходе. Исправление возвращается
