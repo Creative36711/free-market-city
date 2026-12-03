@@ -3,6 +3,21 @@
   "max_concurrent_api_executors_local_pc": 2,
   "shared_docker_stack_required": true,
   "roles": {
+    "bootstrap_workspace_engineer": {
+      "title": "Workspace & Docker Bootstrap Engineer",
+      "kind": "executor",
+      "default_tier": "cheap",
+      "allowed_write_globs": [
+        "package.json",
+        "pnpm-workspace.yaml",
+        "tsconfig.base.json",
+        "compose.yaml",
+        ".env.example",
+        "packages/contracts/**",
+        "apps/worker/**"
+      ],
+      "min_commands": ["pnpm typecheck"]
+    },
     "ledger_economy_engineer": {
       "title": "Ledger & Economy Engineer",
       "kind": "executor",

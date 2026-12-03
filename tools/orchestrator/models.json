@@ -63,6 +63,23 @@
         "est_output_per_1m_usd": 5.0
       }
     },
+    "audit_candidates": [
+      {
+        "model": "google/gemini-4-neon",
+        "family": "google",
+        "prefer_batch_50pct": true
+      },
+      {
+        "model": "anthropic/claude-sonnet-5.5",
+        "family": "anthropic",
+        "prefer_batch_50pct": true
+      },
+      {
+        "model": "openai/gpt-6.2-sol",
+        "family": "openai",
+        "prefer_batch_50pct": true
+      }
+    ],
     "acceptance": {
       "primary": "anthropic/claude-opus-5.5",
       "fallback": "openai/gpt-6.2-sol-high",

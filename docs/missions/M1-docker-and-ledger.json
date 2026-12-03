@@ -14,7 +14,7 @@
     {
       "id": "B0",
       "kind": "executor",
-      "role": "backend_auth_engineer",
+      "role": "bootstrap_workspace_engineer",
       "tier": "cheap",
       "gate": "G1",
       "covers": ["c1", "c5"],
@@ -28,6 +28,16 @@
         "packages/contracts/**",
         "apps/worker/**"
       ],
+      "status": "Queued"
+    },
+    {
+      "id": "A0",
+      "kind": "audit",
+      "role": "integration_migration_auditor",
+      "gate": "G1",
+      "covers": ["c1", "c5"],
+      "depends_on": ["B0"],
+      "allowed_paths": ["docs/evidence/**"],
       "status": "Queued"
     },
     {
@@ -69,6 +79,16 @@
       "id": "A1",
       "kind": "audit",
       "role": "economy_security_auditor",
+      "gate": "G2",
+      "covers": ["c1", "c2", "c3", "c4"],
+      "depends_on": ["K1", "K2"],
+      "allowed_paths": ["docs/evidence/**"],
+      "status": "Queued"
+    },
+    {
+      "id": "A2",
+      "kind": "audit",
+      "role": "integration_migration_auditor",
       "gate": "G2",
       "covers": ["all"],
       "depends_on": ["K1", "K2", "K3"],

@@ -5,22 +5,60 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify-process-foundation:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Check whitespace and conflict markers
-        run: git diff --check
+      - name: Check whitespace and conflict markers across branch diff
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          elif git rev-parse HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1..HEAD
+          else
+            git diff --check
+          fi
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Validate orchestrator config and invariants
+      - name: Check markdown internal links
+        run: |
+          python3 -c '
+          import re, pathlib, sys
+          root = pathlib.Path(".")
+          broken = []
+          for md in root.rglob("*.md"):
+              txt = md.read_text(encoding="utf-8")
+              for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", txt):
+                  target = m.group(1).split("#")[0].strip()
+                  if not target or target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if not (md.parent / target).exists() and not (root / target).exists():
+                      broken.append((str(md), target))
+          if broken:
+              print("BROKEN LINKS:", broken)
+              sys.exit(1)
+          print("MARKDOWN LINKS: PASS")
+          '
+
+      - name: Validate orchestrator, art tools, and mission manifests
         run: |
           python3 tools/orchestrator/orchestrator.py --check
           python3 -m py_compile tools/orchestrator/orchestrator.py tools/art/cutout-chromakey.py tools/art/blender_iso_template.py
+          python3 tools/art/cutout-chromakey.py --self-test
+          python3 tools/art/blender_iso_template.py --self-test
