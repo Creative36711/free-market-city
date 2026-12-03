@@ -375,6 +375,7 @@ def build_reviewer_final_prompts(
     card_outcomes: list[dict[str, Any]],
     g2_results: list[dict[str, Any]],
     total_cost_usd: float,
+    diff_stat: str = "",
 ) -> tuple[str, str]:
     sys_prompt = (
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
@@ -391,6 +392,7 @@ def build_reviewer_final_prompts(
         "mission": {"id": mission.get("id"), "title": mission.get("title"), "criteria": mission.get("criteria")},
         "card_outcomes": card_outcomes,
         "g2_results": g2_results,
+        "mission_diff_stat": diff_stat[:8000],
         "total_cost_usd": round(total_cost_usd, 4),
     }
     return sys_prompt, json.dumps(payload, ensure_ascii=False, indent=2)

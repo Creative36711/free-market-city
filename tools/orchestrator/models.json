@@ -53,7 +53,7 @@
       "est_input_per_1m_usd": 2.0,
       "est_cached_input_per_1m_usd": 0.1,
       "est_output_per_1m_usd": 10.0,
-      "note": "Replaces Warden & Coordinator/Planner: owns 1-mission planning, card slicing, B0 oracle rehearsal review, agent feedback resolution, and final acceptance"
+      "note": "Replaces Warden & Coordinator/Planner: owns 1-mission planning, card slicing, B0 oracle rehearsal review, agent feedback resolution, and final acceptance. est_* reflects claude-opus-5.5:batch (-50% of $4/$20 sync)"
     },
     "audit_cross_family": {
       "when_executor_family_in_anthropic": {
@@ -206,12 +206,30 @@
       "min_tier": "critical",
       "required_gate": "G2",
       "auditor": "Integration & Migration Auditor"
+    },
+    {
+      "pattern": "compose.yaml",
+      "min_tier": "standard",
+      "required_gate": "G2",
+      "auditor": "Integration & Migration Auditor"
+    },
+    {
+      "pattern": "pnpm-workspace.yaml",
+      "min_tier": "standard",
+      "required_gate": "G2",
+      "auditor": "Integration & Migration Auditor"
+    },
+    {
+      "pattern": "package.json",
+      "min_tier": "standard",
+      "required_gate": "G2",
+      "auditor": "Integration & Migration Auditor"
     }
   ],
   "game_runtime": {
     "chat_translation_groq": {
-      "primary": "openai/gpt-oss-20b",
-      "quality_upgrade": "openai/gpt-oss-120b",
+      "primary": "openai/gpt-oss-120b",
+      "fallback": "openai/gpt-oss-20b",
       "canonical_pivot": "en",
       "redis_cache": true
     },

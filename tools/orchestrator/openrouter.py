@@ -119,15 +119,34 @@ class UsageLedger:
         if not self.daily_spend_path or delta_usd <= 0:
             return
         self.daily_spend_path.parent.mkdir(parents=True, exist_ok=True)
-        data: dict[str, float] = {}
-        if self.daily_spend_path.exists():
+        lock_path = self.daily_spend_path.with_suffix(".lock")
+        lock_fh = lock_path.open("a+b")
+        try:
             try:
-                data = json.loads(self.daily_spend_path.read_text(encoding="utf-8"))
+                import fcntl  # type: ignore[import-not-found]
+
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                pass
+            data: dict[str, float] = {}
+            if self.daily_spend_path.exists():
+                try:
+                    data = json.loads(self.daily_spend_path.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            day = self._today_utc()
+            data[day] = round(float(data.get(day, 0.0)) + delta_usd, 6)
+            tmp_path = self.daily_spend_path.with_suffix(f".tmp.{os.getpid()}")
+            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.daily_spend_path)
+        finally:
+            try:
+                import fcntl  # type: ignore[import-not-found]
+
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             except Exception:
-                data = {}
-        day = self._today_utc()
-        data[day] = round(float(data.get(day, 0.0)) + delta_usd, 6)
-        self.daily_spend_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                pass
+            lock_fh.close()
 
     def record(self, role: str, card_id: str, res: LLMResult) -> None:
         self.total_cost_usd = round(self.total_cost_usd + res.cost_usd, 6)
@@ -193,17 +212,20 @@ class OpenRouterClient:
     def get_batch_capable_models(self) -> set[str]:
         if self._batch_capable_cache is not None:
             return self._batch_capable_cache
-        try:
-            models = self.fetch_models()
-            capable = {
-                m["id"][: -len(":batch")]
-                for m in models
-                if str(m.get("id", "")).endswith(":batch")
-            }
-            self._batch_capable_cache = capable
-        except Exception:
-            self._batch_capable_cache = set()
-        return self._batch_capable_cache
+        for attempt in range(2):
+            try:
+                models = self.fetch_models()
+                capable = {
+                    m["id"][: -len(":batch")]
+                    for m in models
+                    if str(m.get("id", "")).endswith(":batch")
+                }
+                self._batch_capable_cache = capable
+                return capable
+            except Exception:
+                if attempt == 0:
+                    time.sleep(2)
+        return set()
 
     def fetch_free_models(self) -> list[str]:
         models = self.fetch_models()
@@ -233,7 +255,8 @@ class OpenRouterClient:
         if role_kind not in allowed_roles and effective_role not in allowed_roles:
             return False
         capable = self.get_batch_capable_models()
-        return (not capable) or (model in capable)
+        # Fail-closed: if OpenRouter catalog fetch failed (capable is empty), fall back safely to sync
+        return model in capable
 
     @staticmethod
     def _supports_temperature(model: str) -> bool:
@@ -334,7 +357,7 @@ class OpenRouterClient:
                 payload_obj["reasoning"] = {"effort": reasoning_effort}
             body = json.dumps(payload_obj).encode("utf-8")
 
-            for attempt, delay in enumerate((0, 4), 1):
+            for attempt, delay in enumerate((0, 3, 8), 1):
                 if delay:
                     time.sleep(delay)
                 req = urllib.request.Request(
@@ -369,7 +392,15 @@ class OpenRouterClient:
                         )
                         body = json.dumps(payload_obj).encode("utf-8")
                         continue
-                    if e.code in (404, 429, 500, 502, 503):
+                    if e.code == 429:
+                        ra = e.headers.get("Retry-After") if e.headers else None
+                        try:
+                            wait_s = min(60.0, max(2.0, float(ra))) if ra else float(3 * attempt)
+                        except ValueError:
+                            wait_s = float(3 * attempt)
+                        time.sleep(wait_s)
+                        continue
+                    if e.code in (404, 500, 502, 503):
                         continue
                     raise RuntimeError(last_err) from e
                 except (TimeoutError, urllib.error.URLError, OSError) as e:
