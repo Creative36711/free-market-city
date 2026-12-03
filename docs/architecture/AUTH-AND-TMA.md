@@ -11,8 +11,9 @@
 
 - **`users` (`account_id UUID PRIMARY KEY`)** — игровая сущность персонажа,
   настройки языка (`en`/`ru`), статус, привязка к `Vault`/`Pocket`-счетам и
-  подготовленные поля комплаенса (`country_code`, `kyc_tier`,
-  `withdrawal_frozen`, `risk_score` по `docs/architecture/LEDGER-BLUEPRINT.md`).
+  базовые антифрод-флаги (`withdrawal_frozen`, `risk_score` по
+  `docs/architecture/LEDGER-BLUEPRINT.md`). Юридические/гео-фильтры в код
+  не закладываются (`FMC-D-019`).
 - **`auth_identities`** — независимые способы входа на один `account_id`:
   - `provider = 'telegram'` (`provider_uid = telegram_user_id`, уникальный индекс);
   - `provider = 'ton_wallet'` (в Фазе 5+ через TON Proof);
