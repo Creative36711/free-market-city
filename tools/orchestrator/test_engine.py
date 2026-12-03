@@ -74,6 +74,9 @@ class MockClient(OpenRouterClient):
         image_paths: list[Path] | None = None,
         prefer_batch: bool = False,
         reasoning_effort: str | None = None,
+        max_tokens: int | None = None,
+        timeout_sec: int = 300,
+        on_batch_created: Any = None,
     ) -> LLMResult:
         use_batch = self.should_use_batch(role_kind, models[0], bool(image_paths), prefer_batch)
         call_rec = {
@@ -86,6 +89,8 @@ class MockClient(OpenRouterClient):
             "image_paths": [str(p) for p in (image_paths or [])],
             "mode": "batch" if use_batch else "sync",
             "reasoning_effort": reasoning_effort,
+            "max_tokens": max_tokens,
+            "timeout_sec": timeout_sec,
         }
         self.calls.append(call_rec)
         content = self.handler(call_rec)
@@ -722,6 +727,133 @@ def test_auditor_cannot_bypass_reviewer_to_owner(
         assert any(c["role"] == "reviewer_feedback" for c in client2.calls)
 
 
+def test_branch_safety_delete_paths_audit_diff_resume_and_truncation(
+    models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
+) -> None:
+    """Verify mission/<id> branch safety off main, delete_paths, real diff in A1, --no-batch, --resume, and finish_reason=length."""
+    # 1. OpenRouter truncation & Anthropic provider stickiness
+    try:
+        OpenRouterClient._extract_choice_content(
+            {"choices": [{"finish_reason": "length", "message": {"content": "{partial"}}]},
+            "anthropic/claude-opus-5.5",
+        )
+        raise AssertionError("Expected RuntimeError on finish_reason=length")
+    except RuntimeError as exc:
+        assert "finish_reason=length" in str(exc)
+    assert OpenRouterClient._provider_prefs("anthropic/claude-sonnet-5.5", True) == {
+        "order": ["Anthropic"],
+        "allow_fallbacks": True,
+    }
+
+    # 2. Protected main branch safety + delete_paths + real diff in A1 + --no-batch + --resume
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+        main_before = subprocess.run(
+            ["git", "rev-parse", "main"], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        (repo / "apps" / "worker").mkdir(parents=True, exist_ok=True)
+        (repo / "apps" / "worker" / "stale.py").write_text("OLD = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add stale"], cwd=repo, check=True, capture_output=True)
+        main_after_stale = subprocess.run(
+            ["git", "rev-parse", "main"], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        assert main_before != main_after_stale
+
+        mission = {
+            "id": "M-SAFE-1",
+            "title": "Branch safety + delete_paths + audit diff + resume",
+            "status": "Ready",
+            "criteria": {"c1": "replace stale with clean.py"},
+            "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 -c \"import apps.worker.clean\""],
+            "cards": [
+                {
+                    "id": "K1",
+                    "kind": "executor",
+                    "role": "bootstrap_workspace_engineer",
+                    "covers": ["c1"],
+                    "depends_on": [],
+                    "allowed_paths": ["apps/worker/**"],
+                    "oracle": ["python3 -c \"import apps.worker.clean\""],
+                    "negative_case": "Missing clean fails",
+                    "prompt": "Remove stale.py and create clean.py",
+                    "status": "Queued",
+                },
+                {
+                    "id": "A1",
+                    "kind": "audit",
+                    "role": "integration_migration_auditor",
+                    "covers": ["all"],
+                    "depends_on": ["K1"],
+                    "allowed_paths": ["docs/evidence/**"],
+                    "oracle": ["python3 -c \"import apps.worker.clean\""],
+                    "negative_case": "Audit fails if clean missing",
+                    "prompt": "Audit K1 diff",
+                    "status": "Queued",
+                },
+            ],
+        }
+
+        def handler_interrupt(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                return {
+                    "status": "ready_for_oracle",
+                    "files": [{"path": "apps/worker/clean.py", "content": "CLEAN_MARKER = 777\n"}],
+                    "delete_paths": ["apps/worker/stale.py"],
+                }
+            if c["role"] == "auditor" and c["card_id"] == "K1":
+                assert c["mode"] == "sync", "no_batch=True must force sync!"
+                return {"verdict": "pass", "blocking_findings": []}
+            if c["role"] == "auditor" and c["card_id"] == "A1":
+                assert "CLEAN_MARKER = 777" in c["user_prompt"], "Audit card A1 MUST receive real code/diff, not just --stat!"
+                return {
+                    "verdict": "rework",
+                    "blocking_findings": [{"id": "F1", "file": "apps/worker/clean.py", "symptom": "check", "failing_check": "x", "required_fix": "ok"}],
+                }
+            if c["role"] == "reviewer_feedback":
+                return {"resolution": "physical_blocker", "blocker_reason": "Simulated pause before A1 completes"}
+            raise AssertionError(f"Unexpected {c['role']}")
+
+        c1 = MockClient(models_cfg, handler_interrupt)
+        e1 = OrchestratorEngine(
+            repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=c1, no_batch=True
+        )
+        out1 = e1.run_single_mission(mission=copy.deepcopy(mission))
+        assert out1.status == STATUS_BLOCKED_WAIT_OWNER
+        # Local main must NEVER have been mutated! Work happened on mission/m-safe-1
+        cur_main = subprocess.run(
+            ["git", "rev-parse", "main"], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        assert cur_main == main_after_stale, "Local main must stay untouched!"
+        cur_branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        assert cur_branch == "mission/m-safe-1"
+        assert not (repo / "apps" / "worker" / "stale.py").exists()
+        assert (repo / "apps" / "worker" / "clean.py").exists()
+
+        # Resume from saved state: K1 must NOT re-run; only A1 + reviewer_final run!
+        saved = json.loads((repo / ".artifacts" / "orchestrator" / "M-SAFE-1-state.json").read_text(encoding="utf-8"))
+
+        def handler_resume(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                raise AssertionError("K1 was already Done and must NOT re-run on --resume!")
+            if c["role"] == "auditor":
+                assert "CLEAN_MARKER = 777" in c["user_prompt"]
+                return {"verdict": "pass", "blocking_findings": []}
+            if c["role"] == "reviewer_final":
+                return {"verdict": "ACCEPTED", "summary_for_owner": "Resumed and accepted."}
+            raise AssertionError(f"Unexpected {c['role']}")
+
+        c2 = MockClient(models_cfg, handler_resume)
+        e2 = OrchestratorEngine(
+            repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=c2, no_batch=True
+        )
+        out2 = e2.run_single_mission(resume_state=saved)
+        assert out2.status == STATUS_ACCEPTED_WAIT_OWNER, out2.summary
+
+
 def main() -> int:
     models_cfg = load_json(ORCH_DIR / "models.json")
     roles_cfg = load_json(ORCH_DIR / "roles.json")
@@ -735,11 +867,13 @@ def main() -> int:
     test_audit_cross_family_and_need_files_and_daily_cap(models_cfg, roles_cfg)
     test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg)
     test_auditor_cannot_bypass_reviewer_to_owner(models_cfg, roles_cfg)
+    test_branch_safety_delete_paths_audit_diff_resume_and_truncation(models_cfg, roles_cfg)
     print(
-        "test_engine: PASS (10/10 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "test_engine: PASS (11/11 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
         "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
         "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
-        "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor)"
+        "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor, "
+        "protected main safety + delete_paths + A1 real diff + --no-batch + --resume + length truncation)"
     )
     return 0
 

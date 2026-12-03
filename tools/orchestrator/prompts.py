@@ -69,8 +69,16 @@ def build_reviewer_plan_prompts(
 ) -> tuple[str, str]:
     arch_context = read_context_files(
         repo_root,
-        ["AGENTS.md", "docs/architecture/LEDGER-BLUEPRINT.md", "docs/product/GAME-RULES-BASELINE.md"],
-        max_chars_each=5000,
+        [
+            "AGENTS.md",
+            "docs/architecture/TECH-STACK.md",
+            "docs/architecture/LEDGER-BLUEPRINT.md",
+            "docs/architecture/AUTH-AND-TMA.md",
+            "docs/art/MAP-GRID-AND-PASSABILITY.md",
+            "docs/art/STYLE-BRIEF-25D.md",
+            "docs/product/GAME-RULES-BASELINE.md",
+        ],
+        max_chars_each=35000,
     )
     roles_summary = json.dumps(
         {
@@ -90,12 +98,17 @@ def build_reviewer_plan_prompts(
         "architecture, and product quality. All Executors, Auditors, and the Python runner are your subordinates; "
         "the human Master (Owner) handles ONLY physical blockers outside the repo (hardware/Docker daemon/credits/secrets/"
         "real-money approvals) and go/no-go between missions.\n"
-        "IMPORTANT: PHASES.md and any Draft files under docs/missions/ are strictly non-binding rough notes — "
-        "do NOT blindly copy them. YOU decide what single vertical mission to build next, its criteria c1..cn, "
-        "card slicing K1..Kn + cross-family audit cards A*, B0 rehearsal_checks, and final_oracle, and YOU bear "
-        "full accountability for the outcome.\n"
-        "Plan STRICTLY ONE next vertical mission (NEVER two). Every executor card MUST use a valid role from "
-        "Available Roles below, stay within its allowed_write_globs, and declare non-empty prompt, oracle, and negative_case.\n"
+        "ARCHITECTURE BOUNDARY:\n"
+        "- HARD INVARIANTS (MUST respect): TECH-STACK.md (pnpm TS monorepo @fmc/*, Fastify, Vite/React/PixiJS, "
+        "PostgreSQL 16, Redis), LEDGER-BLUEPRINT.md (BIGINT Bucks, append-only, SUM(delta)=0 DEFERRABLE trigger, "
+        "DB cached_balance trigger, idempotency_key+request_hash 409, regions(parent_id, tier), tax_obligations), "
+        "5% integer fee math (FMC-D-006), 32x32 grid & NW sun (MAP-GRID-AND-PASSABILITY.md), and FMC-D-019.\n"
+        "- FLEXIBLE DOMAIN (YOUR call): PHASES.md and any Draft files under docs/missions/ are non-binding rough notes. "
+        "YOU decide what single vertical mission to build next, how to slice cards, UX flows, pacing, and fun.\n"
+        "SLICING DISCIPLINE: Plan STRICTLY ONE next vertical mission (NEVER two). Slice executor cards narrowly "
+        "(<= 5-8 files / ~400 LOC per card) so single-turn JSON generation never hits output limits. "
+        "Every card MUST use a valid role from roles.json, stay within its allowed_write_globs, and declare non-empty "
+        "prompt, oracle, and negative_case.\n"
         "Return JSON:\n"
         "{\n"
         '  "mission": {\n'
@@ -126,8 +139,8 @@ def build_reviewer_plan_prompts(
         "  }\n"
         "}\n\n"
         f"Available Roles (roles.json):\n{roles_summary}\n\n"
-        f"Key Project Context:\n{arch_context}\n\n"
-        f"Roadmap (non-binding recommendation only):\n{phases_doc[:10000]}"
+        f"Full Architecture & Rules Context:\n{arch_context}\n\n"
+        f"Roadmap (non-binding recommendation only):\n{phases_doc[:15000]}"
     )
     user_payload: dict[str, Any] = {
         "completed_missions": completed_missions,
@@ -203,12 +216,6 @@ def build_executor_prompts(
     requested_files_blob: str = "",
     allow_dispute: bool = False,
 ) -> tuple[str, str]:
-    dispute_note = (
-        ' If Auditor blocking_findings conflict with the mission spec or are factually wrong, you may return '
-        '"status": "dispute" with "dispute": {"reason": "...", "finding_ids": ["..."]}.'
-        if allow_dispute
-        else ""
-    )
     stable_spec = json.dumps(
         {
             "mission": {"id": mission.get("id"), "title": mission.get("title"), "criteria": mission.get("criteria")},
@@ -224,27 +231,29 @@ def build_executor_prompts(
         ensure_ascii=False,
         indent=2,
     )
-    # Place static rules + mission spec + large repo docs in system_prompt for Prompt Cache reuse across turns/retries!
+    # Keep system_prompt 100% invariant across attempts/turns for Prompt Cache hits!
     sys_prompt = truncate_for_context(
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
         f"You are Executor for role `{card.get('role', 'engineer')}`.\n"
         f"Allowed write paths ONLY: {card.get('allowed_paths', [])}.\n"
-        "If you need to read existing repo files before writing, you may return "
+        "If you need to read existing repo files before writing, return "
         '`"status": "need_files", "read_paths": ["rel/path", ...]}` (read-only).\n'
         "You may also return a `feedback` object to Reviewer if you spot a better UX/design or spec ambiguity.\n"
+        "If `dispute_allowed` is true in the user payload and Auditor blocking_findings conflict with the spec or are "
+        'factually wrong, you may return `"status": "dispute"` with `"dispute": {"reason": "...", "finding_ids": ["..."]}`.\n'
         "Return JSON:\n"
         "{\n"
         '  "status": "ready_for_oracle | need_files | feedback | dispute",\n'
         '  "files": [{"path": "relative/path", "content": "full file content"}],\n'
+        '  "delete_paths": ["optional/relative/path/to/remove"],\n'
         '  "read_paths": ["optional if status=need_files"],\n'
         '  "notes": "short summary",\n'
         '  "feedback": {"kind": "question|proposal|spec_conflict", "message": "...", "blocking": false}\n'
         "}"
-        + dispute_note
         + f"\n\n=== MISSION & CARD SPEC ===\n{stable_spec}\n\n=== STABLE CONTEXT ===\n{context_blob}",
         max_context_tokens,
     )
-    dynamic_payload: dict[str, Any] = {"attempt": f"{attempt}/3"}
+    dynamic_payload: dict[str, Any] = {"attempt": f"{attempt}/3", "dispute_allowed": allow_dispute}
     if requested_files_blob:
         dynamic_payload["requested_repo_files"] = requested_files_blob
     if blocking_findings:

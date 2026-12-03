@@ -105,6 +105,58 @@ class WorktreeManager:
             raise RuntimeError(f"git rev-parse HEAD failed: {out}")
         return out.strip()
 
+    def current_branch(self) -> str:
+        rc, out = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], self.repo_root)
+        if rc != 0:
+            raise RuntimeError(f"git rev-parse --abbrev-ref HEAD failed: {out}")
+        return out.strip()
+
+    def ensure_clean_and_mission_branch(self, mission_id: str) -> str:
+        """Refuse dirty worktree and switch off protected main/master onto mission/<id>."""
+        rc, st = run_cmd(["git", "status", "--porcelain"], self.repo_root)
+        if rc != 0:
+            raise RuntimeError(f"git status failed: {st}")
+        dirty = [
+            line
+            for line in st.splitlines()
+            if line.strip() and not line[3:].strip().startswith(".artifacts/")
+        ]
+        if dirty:
+            raise RuntimeError(
+                "Repository has uncommitted changes before mission start:\n" + "\n".join(dirty[:15])
+            )
+        cur = self.current_branch()
+        if cur in {"main", "master"}:
+            safe_m = mission_id.lower().replace("/", "-")
+            target_br = f"mission/{safe_m}"
+            rc_chk, _ = run_cmd(["git", "rev-parse", "--verify", target_br], self.repo_root)
+            cmd = ["git", "checkout", target_br] if rc_chk == 0 else ["git", "checkout", "-b", target_br]
+            rc_sw, out_sw = run_cmd(cmd, self.repo_root)
+            if rc_sw != 0:
+                raise RuntimeError(f"Failed to switch off '{cur}' to '{target_br}': {out_sw}")
+            return target_br
+        return cur
+
+    @staticmethod
+    def hydrate_js_deps(target_dir: Path) -> None:
+        """Install workspace JS deps offline/cached when pnpm workspace exists without node_modules."""
+        if (target_dir / "node_modules").exists():
+            return
+        has_lock = (target_dir / "pnpm-lock.yaml").exists()
+        has_ws = (target_dir / "pnpm-workspace.yaml").exists() and (target_dir / "package.json").exists()
+        if not (has_lock or has_ws):
+            return
+        if not shutil.which("pnpm"):
+            return
+        cmd = (
+            "pnpm install --frozen-lockfile --prefer-offline"
+            if has_lock
+            else "pnpm install --prefer-offline"
+        )
+        rc, out = run_cmd(cmd, target_dir, timeout_sec=300)
+        if rc != 0:
+            raise RuntimeError(f"pnpm dependency hydration failed in {target_dir}: {out[-800:]}")
+
     def create(
         self,
         card_id: str,
@@ -123,6 +175,7 @@ class WorktreeManager:
         )
         if rc != 0:
             raise RuntimeError(f"git worktree add failed for {card_id}: {out}")
+        self.hydrate_js_deps(wt_dir)
         return WorktreeHandle(repo_root=self.repo_root, path=wt_dir, branch=branch, base_sha=base_sha)
 
     def remove_path(self, wt_dir: Path, branch: str | None = None) -> None:
@@ -143,8 +196,19 @@ class WorktreeManager:
         wt: WorktreeHandle,
         files: list[dict[str, str]],
         allowed_paths: Sequence[str],
+        delete_paths: Sequence[str] | None = None,
     ) -> list[str]:
         written: list[str] = []
+        for raw_del in delete_paths or []:
+            rel = normalize_rel_path(str(raw_del))
+            if not path_matches_allowed(rel, allowed_paths):
+                raise PermissionError(
+                    f"Scope violation (delete): '{rel}' is outside allowed_paths {list(allowed_paths)}"
+                )
+            target = wt.path / rel
+            if target.exists() and target.is_file():
+                target.unlink()
+                written.append(f"-{rel}")
         for entry in files:
             rel = normalize_rel_path(str(entry["path"]))
             if not path_matches_allowed(rel, allowed_paths):
