@@ -26,7 +26,7 @@
 - [Шаблон миссии и задачи](docs/process/MISSION-TEMPLATE.md)
 - [Проект контракта Миссии M1 (Draft)](docs/missions/M1-docker-and-ledger.md)
 - [Чек-лист независимой проверки](docs/process/REVIEW-CHECKLIST.md)
-- [Журнал решений (`FMC-D-001`…`FMC-D-016`)](docs/process/DECISIONS.md)
+- [Журнал решений (`FMC-D-001`…`FMC-D-018`)](docs/process/DECISIONS.md)
 - [Вход для coding-агентов](AGENTS.md)
 - [Детерминированный локальный оркестратор и тиры моделей](tools/orchestrator/models.json)
 - [Профили ролей и зоны записи](tools/orchestrator/roles.json)

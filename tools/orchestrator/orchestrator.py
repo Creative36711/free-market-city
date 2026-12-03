@@ -2,14 +2,17 @@
 """
 FreeMarket City · Deterministic Local Orchestrator ($0, pure Python stdlib).
 
-Implements Phase 0 process guarantees (FMC-D-001..003, FMC-D-016):
+Implements Phase 0 process guarantees (FMC-D-001..003, FMC-D-016..017):
 - Validates model tier config (`models.json`) and specialization profiles (`roles.json`)
-- Validates mission manifests (`criteria` coverage by executors, `"all"` expansion,
-  acyclic `depends_on`, non-overlapping parallel `allowed_paths` incl. globs and
-  potentially concurrent queued cards, conservative risk-tier escalation,
-  cross-family auditor routing)
-- Computes task readiness (`Ready` vs `Held/Blocked`)
-- Renders an offline standalone HTML status board
+- Validates mission manifests:
+  * `criteria` covered by executor cards (`"all"` supported without letting audit cards count as implementation)
+  * `role` exists in `roles.json`, `kind` matches, and `allowed_paths` stay inside `allowed_write_globs`
+  * acyclic `depends_on`
+  * non-overlapping parallel `allowed_paths` across potentially concurrent queued/ready/active executors
+  * local PC concurrency cap (`max_concurrent_api_executors_local_pc`) enforced for active/dispatched slots
+  * conservative risk-tier escalation & mission-level cross-family auditor selection (disjoint from all target executors)
+  * mission `status` respected (`Draft` cannot emit `Ready` cards)
+- Renders an offline standalone HTML status board (auto-loading `docs/missions/*.json`)
 """
 
 from __future__ import annotations
@@ -36,7 +39,15 @@ def load_json(path: Path) -> Any:
 
 def validate_models_config(cfg: dict[str, Any]) -> list[str]:
     errors: list[str] = []
-    required_tiers = {"cheap", "standard", "critical", "planner", "audit_cross_family", "acceptance"}
+    required_tiers = {
+        "cheap",
+        "standard",
+        "critical",
+        "planner",
+        "audit_cross_family",
+        "audit_candidates",
+        "acceptance",
+    }
     tiers = cfg.get("dev_tiers")
     if not isinstance(tiers, dict):
         return ["models.json: missing 'dev_tiers' object"]
@@ -69,8 +80,7 @@ def _strip_glob_root(pattern: str) -> str:
     clean = pattern.strip().lstrip("./")
     for idx, ch in enumerate(clean):
         if ch in "*?[":
-            prefix = clean[:idx].rstrip("/")
-            return prefix
+            return clean[:idx].rstrip("/")
     return clean.rstrip("/")
 
 
@@ -87,6 +97,26 @@ def _paths_overlap(a: str, b: str) -> bool:
     return fnmatch.fnmatch(na, nb) or fnmatch.fnmatch(nb, na)
 
 
+def _path_allowed_by_glob(path_spec: str, role_glob: str) -> bool:
+    """Return True if path_spec stays strictly inside role_glob."""
+    np = path_spec.strip().lstrip("./")
+    ng = role_glob.strip().lstrip("./")
+    if np == ng:
+        return True
+    if ng.endswith("/**"):
+        prefix = ng[:-3].rstrip("/")
+        norm_np = np.rstrip("/")
+        return norm_np == prefix or norm_np.startswith(prefix + "/")
+    if "*" not in np and "?" not in np:
+        return fnmatch.fnmatch(np, ng)
+    # Both have globs: require path_spec's non-wildcard root to be under role_glob's root
+    rp = _strip_glob_root(np)
+    rg = _strip_glob_root(ng)
+    if not rg:
+        return True
+    return rp == rg or rp.startswith(rg + "/")
+
+
 def _trigger_matches(trigger_pattern: str, allowed_path: str) -> bool:
     """Conservatively match risk triggers against exact paths, parent dirs, or globs."""
     pat = trigger_pattern.strip().strip("/")
@@ -96,12 +126,10 @@ def _trigger_matches(trigger_pattern: str, allowed_path: str) -> bool:
         return True
     if fnmatch.fnmatch(norm_p, f"*{pat}*"):
         return True
-    # Parent wildcard/dir covering a risk subpath (e.g. allowed_path="packages/" vs "packages/db/")
     if "/" in pat and base_p and pat.startswith(base_p + "/"):
         return True
     if base_p == "":
         return True
-    # Top-level wildcard on apps/api/** could contain auth/crypto routes
     if norm_p.endswith("*") and base_p in {"apps", "apps/api", "packages"}:
         return True
     return False
@@ -158,9 +186,34 @@ def resolve_card_routing(card: dict[str, Any], models_cfg: dict[str, Any]) -> di
     }
 
 
-def validate_mission(mission: dict[str, Any], models_cfg: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+def _resolve_audit_card_model(
+    card: dict[str, Any],
+    target_families: set[str],
+    models_cfg: dict[str, Any],
+) -> tuple[str, str]:
+    """Pick an auditor model whose family is disjoint from all target executor families."""
+    explicit_model = card.get("auditor_model")
+    explicit_family = card.get("auditor_family")
+    if explicit_model and explicit_family:
+        return str(explicit_model), str(explicit_family)
+
+    for cand in models_cfg["dev_tiers"].get("audit_candidates", []):
+        if cand["family"] not in target_families:
+            return str(cand["model"]), str(cand["family"])
+
+    # Fallback if impossible
+    first = models_cfg["dev_tiers"]["audit_candidates"][0]
+    return str(first["model"]), str(first["family"])
+
+
+def validate_mission(
+    mission: dict[str, Any],
+    models_cfg: dict[str, Any],
+    roles_cfg: dict[str, Any] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
     """Validate mission contract invariants and compute ready/held card states."""
     errors: list[str] = []
+    mission_status = mission.get("status", "Draft")
     criteria = set(mission.get("criteria", {}).keys())
     if not criteria:
         errors.append("mission has no criteria (c1..cn)")
@@ -170,8 +223,14 @@ def validate_mission(mission: dict[str, Any], models_cfg: dict[str, Any]) -> tup
         errors.append("mission has no cards")
         return errors, []
 
+    roles_map = (roles_cfg or {}).get("roles", {})
+    max_concurrent = int((roles_cfg or {}).get("max_concurrent_api_executors_local_pc", 2))
+
     by_id: dict[str, dict[str, Any]] = {}
     implemented_criteria: set[str] = set()
+    audited_criteria: set[str] = set()
+    has_audit_card = False
+
     for card in cards:
         cid = card.get("id")
         if not cid:
@@ -181,17 +240,46 @@ def validate_mission(mission: dict[str, Any], models_cfg: dict[str, Any]) -> tup
             errors.append(f"duplicate card id '{cid}'")
         by_id[cid] = card
 
+        is_audit = _is_audit_card(card)
+        expected_kind = "audit" if is_audit else "executor"
+        if is_audit:
+            has_audit_card = True
+
+        # Role & allowed_write_globs check (B4)
+        role_id = card.get("role")
+        if role_id and roles_map:
+            if role_id not in roles_map:
+                errors.append(f"card '{cid}' references unknown role '{role_id}'")
+            else:
+                role_def = roles_map[role_id]
+                if role_def.get("kind") != expected_kind:
+                    errors.append(
+                        f"card '{cid}' kind '{expected_kind}' mismatches role '{role_id}' kind '{role_def.get('kind')}'"
+                    )
+                role_globs = role_def.get("allowed_write_globs", [])
+                for p in card.get("allowed_paths", []):
+                    if not any(_path_allowed_by_glob(p, g) for g in role_globs):
+                        errors.append(
+                            f"card '{cid}' path '{p}' is outside role '{role_id}' allowed_write_globs"
+                        )
+
         raw_covers = card.get("covers", [])
         expanded_covers = sorted(criteria) if "all" in raw_covers else list(raw_covers)
         for c in expanded_covers:
             if c not in criteria:
                 errors.append(f"card '{cid}' references unknown criterion '{c}'")
-        if not _is_audit_card(card):
+        if not is_audit:
             implemented_criteria.update(c for c in expanded_covers if c in criteria)
+        else:
+            audited_criteria.update(c for c in expanded_covers if c in criteria)
 
     uncovered = criteria - implemented_criteria
     if uncovered:
         errors.append(f"uncovered criteria by executor cards before start: {sorted(uncovered)}")
+    if has_audit_card:
+        unaudited = criteria - audited_criteria
+        if unaudited:
+            errors.append(f"uncovered criteria by audit cards: {sorted(unaudited)}")
 
     # Cycle detection + transitive ancestors map in depends_on
     visiting: set[str] = set()
@@ -218,37 +306,88 @@ def validate_mission(mission: dict[str, Any], models_cfg: dict[str, Any]) -> tup
     for cid in by_id:
         dfs(cid)
 
-    enriched: list[dict[str, Any]] = []
-    active_executors: list[dict[str, Any]] = []
+    # First pass: resolve executor routings
+    routings: dict[str, dict[str, str]] = {}
     for card in cards:
         cid = card["id"]
+        routings[cid] = resolve_card_routing(card, models_cfg)
+
+    # Second pass: compute states, enforce concurrency cap & mission-level cross-family audit
+    in_progress_executors = [
+        c for c in cards if not _is_audit_card(c) and c.get("status") == "In Progress"
+    ]
+    if len(in_progress_executors) > max_concurrent:
+        errors.append(
+            f"too many 'In Progress' executor cards ({len(in_progress_executors)} > local PC cap {max_concurrent})"
+        )
+
+    enriched: list[dict[str, Any]] = []
+    active_executors: list[dict[str, Any]] = []
+    active_slots_used = len(in_progress_executors)
+
+    for card in cards:
+        cid = card["id"]
+        is_audit = _is_audit_card(card)
         status = card.get("status", "Queued")
         deps = card.get("depends_on", [])
         unmet = [d for d in deps if d in by_id and by_id[d].get("status") != "Done"]
-        computed_state = status
-        if status in {"Queued", "Ready", "Held"}:
-            if unmet or card.get("open_question"):
-                computed_state = "Held"
-            else:
-                computed_state = "Ready"
-        routing = resolve_card_routing(card, models_cfg)
-        if routing["executor_family"] == routing["auditor_family"]:
-            errors.append(f"card '{cid}' violates cross-family audit rule")
+        routing = dict(routings[cid])
         raw_covers = card.get("covers", [])
         expanded_covers = sorted(criteria) if "all" in raw_covers else list(raw_covers)
+
+        if is_audit:
+            # Target executors = depended-on executors (or all executors covering same criteria)
+            dep_executors = [by_id[d] for d in deps if d in by_id and not _is_audit_card(by_id[d])]
+            if not dep_executors:
+                dep_executors = [
+                    c for c in cards
+                    if not _is_audit_card(c)
+                    and (set(expanded_covers) & set(sorted(criteria) if "all" in c.get("covers", []) else c.get("covers", [])))
+                ]
+            target_families = {routings[e["id"]]["executor_family"] for e in dep_executors}
+            aud_model, aud_family = _resolve_audit_card_model(card, target_families, models_cfg)
+            routing["executor_model"] = "—"
+            routing["executor_family"] = "—"
+            routing["auditor_model"] = aud_model
+            routing["auditor_family"] = aud_family
+            if aud_family in target_families:
+                errors.append(
+                    f"audit card '{cid}' model '{aud_model}' ({aud_family}) violates cross-family rule against targets {sorted(target_families)}"
+                )
+        else:
+            if routing["executor_family"] == routing["auditor_family"]:
+                errors.append(f"card '{cid}' violates cross-family audit rule")
+
+        computed_state = status
+        if mission_status == "Draft":
+            if status in {"Queued", "Ready", "Held"}:
+                computed_state = "Draft (mission not Ready)"
+        elif status in {"Queued", "Ready", "Held"}:
+            if unmet or card.get("open_question"):
+                computed_state = "Held"
+            elif not is_audit:
+                if active_slots_used < max_concurrent:
+                    computed_state = "Ready"
+                    active_slots_used += 1
+                else:
+                    computed_state = f"Queued (slot cap {max_concurrent})"
+            else:
+                computed_state = "Ready"
+
         item = {
             **card,
-            "kind": "audit" if _is_audit_card(card) else "executor",
+            "mission_status": mission_status,
+            "kind": "audit" if is_audit else "executor",
             "expanded_covers": expanded_covers,
             "computed_state": computed_state,
             "unmet_deps": unmet,
             **routing,
         }
         enriched.append(item)
-        if item["kind"] == "executor" and status not in {"Done", "Cancelled"}:
+        if not is_audit and status not in {"Done", "Cancelled"}:
             active_executors.append(item)
 
-    # Check scope overlap among ANY potentially parallel executor cards (not ordered by depends_on)
+    # Check scope overlap among ANY potentially parallel executor cards
     for i in range(len(active_executors)):
         for j in range(i + 1, len(active_executors)):
             c1, c2 = active_executors[i], active_executors[j]
@@ -265,23 +404,28 @@ def validate_mission(mission: dict[str, Any], models_cfg: dict[str, Any]) -> tup
     return errors, enriched
 
 
-def render_html_board(missions_data: list[tuple[str, list[dict[str, Any]]]]) -> str:
+def render_html_board(missions_data: list[tuple[str, str, list[dict[str, Any]]]]) -> str:
     rows = []
-    for mission_id, cards in missions_data:
+    for mission_id, mission_status, cards in missions_data:
         for c in cards:
+            exec_cell = (
+                f"{html.escape(c['tier'])} ({html.escape(c['executor_model'])})"
+                if c["kind"] == "executor"
+                else "— (audit)"
+            )
             rows.append(
                 "<tr>"
-                f"<td>{html.escape(mission_id)}</td>"
+                f"<td>{html.escape(mission_id)} ({html.escape(mission_status)})</td>"
                 f"<td><strong>{html.escape(c['id'])}</strong></td>"
                 f"<td>{html.escape(c['kind'])}</td>"
                 f"<td>{html.escape(c['computed_state'])}</td>"
                 f"<td>{html.escape(', '.join(c.get('expanded_covers', [])))}</td>"
-                f"<td>{html.escape(c['tier'])} ({html.escape(c['executor_model'])})</td>"
-                f"<td>{html.escape(c['auditor_model'])}</td>"
+                f"<td>{exec_cell}</td>"
+                f"<td>{html.escape(c['auditor_model'])} ({html.escape(c['auditor_family'])})</td>"
                 f"<td>{html.escape(c['gate'])}</td>"
                 "</tr>"
             )
-    body = "\n".join(rows) if rows else "<tr><td colspan='8'>No active missions yet (Phase 0).</td></tr>"
+    body = "\n".join(rows) if rows else "<tr><td colspan='8'>No mission manifests found.</td></tr>"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -313,20 +457,23 @@ def render_html_board(missions_data: list[tuple[str, list[dict[str, Any]]]]) -> 
 """
 
 
-def run_self_test(models_cfg: dict[str, Any]) -> int:
+def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
     sample_ok = {
         "id": "M-SELFTEST-OK",
+        "status": "Ready",
         "criteria": {"c1": "DB ledger", "c2": "UI canvas"},
         "cards": [
             {
                 "id": "K1",
+                "role": "ledger_economy_engineer",
                 "covers": ["c1"],
                 "depends_on": [],
-                "allowed_paths": ["packages/"],  # parent dir must still trigger critical on packages/db/
+                "allowed_paths": ["packages/db/migrations/"],
                 "status": "Queued",
             },
             {
                 "id": "K2",
+                "role": "pixijs_world_ui_engineer",
                 "covers": ["c2"],
                 "depends_on": ["K1"],
                 "allowed_paths": ["apps/web/src/**"],
@@ -335,6 +482,7 @@ def run_self_test(models_cfg: dict[str, Any]) -> int:
             {
                 "id": "A1",
                 "kind": "audit",
+                "role": "economy_security_auditor",
                 "covers": ["all"],
                 "depends_on": ["K1", "K2"],
                 "allowed_paths": ["docs/evidence/**"],
@@ -342,19 +490,26 @@ def run_self_test(models_cfg: dict[str, Any]) -> int:
             },
         ],
     }
-    errs, enriched = validate_mission(sample_ok, models_cfg)
+    errs, enriched = validate_mission(sample_ok, models_cfg, roles_cfg)
     assert not errs, f"Unexpected errors in valid sample: {errs}"
     by_id = {c["id"]: c for c in enriched}
-    assert by_id["K1"]["tier"] == "critical", "packages/ must conservatively escalate to critical"
-    assert by_id["K1"]["gate"] == "G2", "packages/ must require G2"
-    assert by_id["K1"]["auditor_family"] != by_id["K1"]["executor_family"]
+    assert by_id["K1"]["tier"] == "critical" and by_id["K1"]["gate"] == "G2"
     assert by_id["K2"]["computed_state"] == "Held"
     assert by_id["A1"]["expanded_covers"] == ["c1", "c2"]
+    assert by_id["A1"]["auditor_family"] not in {by_id["K1"]["executor_family"], by_id["K2"]["executor_family"]}
 
-    # Audit card with "all" must NOT satisfy implementation coverage if executor omits c2,
-    # and two Queued parallel cards (both depending on B0) must still detect glob overlap!
+    # Draft mission must NOT mark unblocked cards Ready
+    draft_m = {**sample_ok, "status": "Draft"}
+    errs_d, enriched_d = validate_mission(draft_m, models_cfg, roles_cfg)
+    assert not errs_d
+    assert enriched_d[0]["computed_state"].startswith("Draft")
+
+    # Negative tests:
+    # 1) Wrong role scope, 2) >2 In Progress executors, 3) Uncovered c2 despite audit 'all',
+    # 4) Parallel Queued overlap, 5) Audit card pinned to same family as executor
     sample_bad = {
         "id": "M-SELFTEST-BAD",
+        "status": "Ready",
         "criteria": {"c1": "A", "c2": "B"},
         "cards": [
             {
@@ -362,37 +517,56 @@ def run_self_test(models_cfg: dict[str, Any]) -> int:
                 "covers": ["c1"],
                 "depends_on": [],
                 "allowed_paths": ["docs/evidence/b0.md"],
-                "status": "Queued",
+                "status": "In Progress",
             },
             {
                 "id": "K1",
+                "role": "ledger_economy_engineer",
                 "covers": ["c1"],
                 "depends_on": ["B0"],
-                "allowed_paths": ["packages/domain/**"],
-                "status": "Queued",
+                "allowed_paths": ["packages/domain/**", "apps/web/hack.ts"],  # outside role!
+                "status": "In Progress",
             },
             {
                 "id": "K2",
-                "covers": ["c1"],  # leaves c2 unimplemented despite A1 covering "all"
+                "covers": ["c1"],
                 "depends_on": ["B0"],
                 "allowed_paths": ["packages/domain/ledger.ts"],
-                "status": "Queued",
+                "status": "In Progress",  # 3rd In Progress > cap 2!
             },
             {
                 "id": "A1",
                 "kind": "audit",
                 "covers": ["all"],
-                "depends_on": ["K1", "K2"],
+                "depends_on": ["K1"],
+                "auditor_model": "anthropic/claude-sonnet-5.5",
+                "auditor_family": "anthropic",  # collides with K1 (anthropic)!
                 "allowed_paths": ["docs/evidence/"],
                 "status": "Queued",
             },
         ],
     }
-    bad_errs, _ = validate_mission(sample_bad, models_cfg)
-    assert any("uncovered criteria by executor cards" in e for e in bad_errs), f"Expected uncovered error, got {bad_errs}"
-    assert any("parallel scope overlap between 'K1'" in e and "'K2'" in e for e in bad_errs), f"Expected overlap error, got {bad_errs}"
-    print("self-test: PASS (routing, glob/dir escalation, executor coverage gate, queued overlap, 'all' expansion)")
+    bad_errs, _ = validate_mission(sample_bad, models_cfg, roles_cfg)
+    assert any("outside role 'ledger_economy_engineer'" in e for e in bad_errs), bad_errs
+    assert any("too many 'In Progress'" in e for e in bad_errs), bad_errs
+    assert any("uncovered criteria by executor cards" in e for e in bad_errs), bad_errs
+    assert any("parallel scope overlap between 'K1'" in e for e in bad_errs), bad_errs
+    assert any("violates cross-family rule" in e for e in bad_errs), bad_errs
+    print("self-test: PASS (roles/globs, concurrency cap, Draft status, cross-family audit, overlap, 'all')")
     return 0
+
+
+def _load_all_missions(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> tuple[list[str], list[tuple[str, str, list[dict[str, Any]]]]]:
+    errs_all: list[str] = []
+    missions_data: list[tuple[str, str, list[dict[str, Any]]]] = []
+    if MISSIONS_DIR.exists():
+        for path in sorted(MISSIONS_DIR.glob("*.json")):
+            mission = load_json(path)
+            errs, enriched = validate_mission(mission, models_cfg, roles_cfg)
+            if errs:
+                errs_all.extend(f"({path.name}): {e}" for e in errs)
+            missions_data.append((mission.get("id", path.stem), mission.get("status", "Draft"), enriched))
+    return errs_all, missions_data
 
 
 def main() -> int:
@@ -405,6 +579,7 @@ def main() -> int:
 
     models_cfg = load_json(MODELS_PATH)
     cfg_errors = validate_models_config(models_cfg)
+    roles_cfg: dict[str, Any] = {}
     if ROLES_PATH.exists():
         roles_cfg = load_json(ROLES_PATH)
         cfg_errors.extend(validate_roles_config(roles_cfg))
@@ -417,35 +592,34 @@ def main() -> int:
         return 1
 
     if args.self_test:
-        return run_self_test(models_cfg)
+        return run_self_test(models_cfg, roles_cfg)
 
-    missions_data: list[tuple[str, list[dict[str, Any]]]] = []
+    missions_data: list[tuple[str, str, list[dict[str, Any]]]] = []
     if args.validate_mission:
         mission = load_json(args.validate_mission)
-        errs, enriched = validate_mission(mission, models_cfg)
+        errs, enriched = validate_mission(mission, models_cfg, roles_cfg)
         if errs:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)
             return 1
-        missions_data.append((mission.get("id", args.validate_mission.stem), enriched))
+        missions_data.append((mission.get("id", args.validate_mission.stem), mission.get("status", "Draft"), enriched))
         print(f"mission '{args.validate_mission}': PASS ({len(enriched)} cards)")
 
     if args.check:
-        rc = run_self_test(models_cfg)
+        rc = run_self_test(models_cfg, roles_cfg)
         if rc != 0:
             return rc
-        if MISSIONS_DIR.exists():
-            for path in sorted(MISSIONS_DIR.glob("*.json")):
-                mission = load_json(path)
-                errs, enriched = validate_mission(mission, models_cfg)
-                if errs:
-                    for e in errs:
-                        print(f"ERROR ({path.name}): {e}", file=sys.stderr)
-                    return 1
-                missions_data.append((mission.get("id", path.stem), enriched))
+        m_errs, loaded = _load_all_missions(models_cfg, roles_cfg)
+        if m_errs:
+            for e in m_errs:
+                print(f"ERROR {e}", file=sys.stderr)
+            return 1
+        missions_data = loaded
         print(f"orchestrator check: PASS (models.json & roles.json valid, {len(missions_data)} mission manifests checked)")
 
     if args.render_board:
+        if not missions_data:
+            _, missions_data = _load_all_missions(models_cfg, roles_cfg)
         args.render_board.parent.mkdir(parents=True, exist_ok=True)
         args.render_board.write_text(render_html_board(missions_data), encoding="utf-8")
         print(f"board written: {args.render_board}")

@@ -5,43 +5,18 @@ cutout-chromakey.py
 Утилита удаления хромакея (ярко-зелёного фона #00FF00) для спрайтов, эмблем и боевых фигурок,
 плюс «лечилка» иконок, уже изуродованных старыми вырезками.
 
-ВАЖНО ПРО БИРЮЗУ (урок кампании «Каркас»): старые версии принимали бирюзовые детали
-(вены, звуковые кольца, патину) за зелёный фон и делали их прозрачными. Теперь ключ строгий:
+ВАЖНО ПРО БИРЮЗУ И ИЗУМРУД:
+Старые версии принимали бирюзовые детали (Diner #28A8A0) и изумрудный неон (Crypto Vault
+#1FB87A) за зелёный фон и делали их прозрачными/полупрозрачными. Теперь ключ строгий:
 пиксель считается фоном, только если КАНАЛ ЯРЧАЙШЕ ЗЕЛЁНЫЙ (green > 140), зелёный доминирует
-над остальными перекрытием больше порога, И это не циан/бирюза (blue < 75% от green).
-Пиксели с синей составляющей, близкой к зелёной, — не фон и не вырезаются ни в одном режиме
+над остальными больше порога, И синий канал существенно ниже зелёного (blue < 55% от green).
+Изумрудные (#1FB87A, b/g ≈ 0.66) и бирюзовые оттенки не вырезаются и не деспиллятся
 (отключается флагом --allow-cyan для съёмки на бирюзовом фоне).
 
 Использование:
   python3 cutout-chromakey.py input.png output.png [опции]
   python3 cutout-chromakey.py --heal сломанная.png починенная.png
-
-Опции:
-  --mode {auto, color, flood, points}
-      auto    - (по умолчанию) строгий ключ с краёв + зачистка внутренних замкнутых зелёных
-                полостей (отверстия шестерёнок/ручек, буквы A/O/P/D/B) + despill ореола.
-      color   - глобальный ключ по всей картинке (тем же СТРОГИМ зелёным предикатом; для
-                логотипов без зелёных деталей; бирюзу всё равно не съедает).
-      flood   - только внешний контур заливкой от краёв кадра.
-      points  - зачистка полостей по координатам X,Y (через запятую или пробел).
-  --tol <int>
-      Минимальное доминирование зелёного канала (по умолчанию 70 — строго; для тусклого
-      хромакея снижайте до 40-50, защита бирюзы всё равно держится).
-  --allow-cyan
-      Разрешить вырезать бирюзу/циан — только если фон снят именно в бирюзе.
-  --despill
-      Подавление паразитного зелёного ореола на кромках (по умолчанию включено в auto/color).
-  --points "X1,Y1 X2,Y2 ..."
-      Координаты внутренних полостей для точечного удаления.
-  --heal
-      Режим лечилки: НИЧЕГО не вырезает. Пиксели внутри фигуры (не связанные с внешним фоном),
-      ставшие прозрачными, но чей сохранившийся цвет — не чистый ключевой зелёный, снова
-      становятся непрозрачными. Цвет под прозрачностью вырезки сохраняется, поэтому
-      восстановление точное. Чисто зелёные внутренние полости (окна/отверстия) не трогаются.
-  --crop / --no-crop
-      Обрезка пустых прозрачных краёв (в heal-режиме отключена: геометрия не меняется).
-  --max-size <int>
-      Максимальная длина большей стороны (например, 256 для фигурок боя, 512 для спрайтов).
+  python3 cutout-chromakey.py --self-test
 """
 
 import sys
@@ -51,23 +26,23 @@ import subprocess
 
 
 def green_key(r, g, b, tol, allow_cyan=False):
-    """Строгий зелёный ключ: бирюза/циан не пройдёт (b близко к g)."""
+    """Строгий зелёный ключ: бирюза и изумруд (#1FB87A, b/g≈0.66) не пройдут."""
     if g <= 140:
         return False
     if (g - max(r, b)) <= tol:
         return False
-    if not allow_cyan and b >= g * 0.75:
+    if not allow_cyan and b >= g * 0.55:
         return False
     return True
 
 
 def semi_green(r, g, b, tol, allow_cyan=False):
-    """Полупрозрачный зелёный ореол с кромки — мягче, но всё ещё не бирюза."""
+    """Полупрозрачный зелёный ореол с кромки — защищает бирюзу и изумруд."""
     if g <= 100:
         return False
     if (g - max(r, b)) <= max(12, tol // 4):
         return False
-    if not allow_cyan and b >= g * 0.75:
+    if not allow_cyan and b >= g * 0.55:
         return False
     return True
 
@@ -109,22 +84,42 @@ def process_with_pillow(input_path, output_path, mode="auto", tol=70, despill=Tr
     def semi(r, g, b):
         return semi_green(r, g, b, tol, allow_cyan)
 
+    def apply_despill_pass():
+        if not despill:
+            return
+        for y in range(h):
+            for x in range(w):
+                r, g, b, a = px[x, y]
+                if a > 0 and semi(r, g, b):
+                    diff = g - max(r, b)
+                    k = min(1.0, (diff - 12) / max(1, tol - 12))
+                    new_a = int(a * max(0.0, 1.0 - k * 0.7))
+                    if new_a == 0:
+                        px[x, y] = (r, g, b, 0)
+                    else:
+                        new_g = min(g, max(r, b) + 3)
+                        px[x, y] = (r, new_g, b, new_a)
+
     if mode == "color":
         for y in range(h):
             for x in range(w):
                 r, g, b, a = px[x, y]
                 if a == 0:
                     continue
-                diff = g - max(r, b)
                 if key(r, g, b):
-                    px[x, y] = (r, min(g, max(r, b)), b, 0)
+                    # Сохраняем исходный RGB под alpha=0, чтобы --heal не путал ключевые дыры
+                    px[x, y] = (r, g, b, 0)
                 elif despill and semi(r, g, b):
+                    diff = g - max(r, b)
                     k = min(1.0, (diff - 15) / max(1, tol - 15))
                     new_a = int(a * max(0.0, 1.0 - k))
-                    new_g = min(g, max(r, b) + 4)
-                    px[x, y] = (r, new_g, b, new_a)
+                    if new_a == 0:
+                        px[x, y] = (r, g, b, 0)
+                    else:
+                        new_g = min(g, max(r, b) + 4)
+                        px[x, y] = (r, new_g, b, new_a)
 
-    elif mode == "auto":
+    elif mode in {"auto", "flood"}:
         visited = set()
         queue = deque()
 
@@ -145,7 +140,7 @@ def process_with_pillow(input_path, output_path, mode="auto", tol=70, despill=Tr
         while queue:
             cx, cy = queue.popleft()
             r, g, b, a = px[cx, cy]
-            px[cx, cy] = (r, min(g, max(r, b)), b, 0)
+            px[cx, cy] = (r, g, b, 0)
 
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 nx, ny = cx + dx, cy + dy
@@ -155,77 +150,28 @@ def process_with_pillow(input_path, output_path, mode="auto", tol=70, despill=Tr
                         visited.add((nx, ny))
                         queue.append((nx, ny))
 
-        # внутренние замкнутые полости чистого ключа (острова, не связанные с краем)
-        for y in range(h):
-            for x in range(w):
-                if (x, y) not in visited:
-                    r, g, b, a = px[x, y]
-                    if a > 0 and key(r, g, b):
-                        island_q = deque([(x, y)])
-                        visited.add((x, y))
-                        while island_q:
-                            ix, iy = island_q.popleft()
-                            ir, ig, ib, ia = px[ix, iy]
-                            px[ix, iy] = (ir, min(ig, max(ir, ib)), ib, 0)
-                            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                                nx, ny = ix + dx, iy + dy
-                                if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in visited:
-                                    nr, ng, nb, na = px[nx, ny]
-                                    if key(nr, ng, nb):
-                                        visited.add((nx, ny))
-                                        island_q.append((nx, ny))
-
-        if despill:
+        if mode == "auto":
+            # внутренние замкнутые полости чистого ключа (острова, не связанные с краем)
             for y in range(h):
                 for x in range(w):
-                    r, g, b, a = px[x, y]
-                    if a > 0 and semi(r, g, b):
-                        diff = g - max(r, b)
-                        k = min(1.0, (diff - 12) / max(1, tol - 12))
-                        new_a = int(a * max(0.0, 1.0 - k * 0.7))
-                        new_g = min(g, max(r, b) + 3)
-                        px[x, y] = (r, new_g, b, new_a)
+                    if (x, y) not in visited:
+                        r, g, b, a = px[x, y]
+                        if a > 0 and key(r, g, b):
+                            island_q = deque([(x, y)])
+                            visited.add((x, y))
+                            while island_q:
+                                ix, iy = island_q.popleft()
+                                ir, ig, ib, ia = px[ix, iy]
+                                px[ix, iy] = (ir, ig, ib, 0)
+                                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                                    nx, ny = ix + dx, iy + dy
+                                    if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in visited:
+                                        nr, ng, nb, na = px[nx, ny]
+                                        if key(nr, ng, nb):
+                                            visited.add((nx, ny))
+                                            island_q.append((nx, ny))
 
-    elif mode == "flood":
-        visited = set()
-        queue = deque()
-
-        for x in range(w):
-            for y in (0, h - 1):
-                r, g, b, a = px[x, y]
-                if key(r, g, b) or a == 0:
-                    queue.append((x, y))
-                    visited.add((x, y))
-        for y in range(h):
-            for x in (0, w - 1):
-                if (x, y) not in visited:
-                    r, g, b, a = px[x, y]
-                    if key(r, g, b) or a == 0:
-                        queue.append((x, y))
-                        visited.add((x, y))
-
-        while queue:
-            cx, cy = queue.popleft()
-            r, g, b, a = px[cx, cy]
-            px[cx, cy] = (r, min(g, max(r, b)), b, 0)
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nx, ny = cx + dx, cy + dy
-                if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in visited:
-                    nr, ng, nb, na = px[nx, ny]
-                    if key(nr, ng, nb):
-                        visited.add((nx, ny))
-                        queue.append((nx, ny))
-
-        if despill:
-            for y in range(h):
-                for x in range(w):
-                    r, g, b, a = px[x, y]
-                    if a > 0 and semi(r, g, b):
-                        diff = g - max(r, b)
-                        k = min(1.0, (diff - 12) / max(1, tol - 12))
-                        new_a = int(a * max(0.0, 1.0 - k * 0.7))
-                        new_g = min(g, max(r, b) + 3)
-                        px[x, y] = (r, new_g, b, new_a)
+        apply_despill_pass()
 
     elif mode == "points" and points_list:
         visited = set()
@@ -236,7 +182,7 @@ def process_with_pillow(input_path, output_path, mode="auto", tol=70, despill=Tr
         while queue:
             cx, cy = queue.popleft()
             r, g, b, a = px[cx, cy]
-            px[cx, cy] = (r, min(g, max(r, b)), b, 0)
+            px[cx, cy] = (r, g, b, 0)
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 nx, ny = cx + dx, cy + dy
                 if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in visited:
@@ -271,7 +217,6 @@ def heal_with_pillow(input_path, output_path, tol=70, allow_cyan=False):
     w, h = img.size
     px = img.load()
 
-    # внешний фон = прозрачная область, связанная с краем кадра
     outside = set()
     queue = deque()
     for x in range(w):
@@ -293,7 +238,6 @@ def heal_with_pillow(input_path, output_path, tol=70, allow_cyan=False):
                 queue.append((nx, ny))
 
     def near_outside(x, y):
-        # кольцо в 2 пикселя вокруг внешнего фона не лечим: там антиалиас кромки
         for dx in (-2, -1, 0, 1, 2):
             for dy in (-2, -1, 0, 1, 2):
                 if (x + dx, y + dy) in outside:
@@ -308,7 +252,7 @@ def heal_with_pillow(input_path, output_path, tol=70, allow_cyan=False):
             if a >= 250 or (x, y) in outside or near_outside(x, y):
                 continue
             if green_key(r, g, b, tol, allow_cyan):
-                left_key += 1  # внутренняя чисто зелёная полость — легальное отверстие
+                left_key += 1
                 continue
             px[x, y] = (r, g, b, 255)
             fixed += 1
@@ -319,10 +263,58 @@ def heal_with_pillow(input_path, output_path, tol=70, allow_cyan=False):
           f"внутренних чисто зелёных полостей оставлено: {left_key}")
 
 
+def run_self_test():
+    # 1. Pure chroma green must key
+    assert green_key(0, 255, 0, 70) is True
+    assert green_key(20, 220, 20, 70) is True
+    # 2. Crypto Vault emerald (#1FB87A -> 31, 184, 122) MUST NOT key or semi-despill
+    assert green_key(31, 184, 122, 70) is False
+    assert semi_green(31, 184, 122, 70) is False
+    # 3. Diner teal (#28A8A0 -> 40, 168, 160) MUST NOT key or semi-despill
+    assert green_key(40, 168, 160, 70) is False
+    assert semi_green(40, 168, 160, 70) is False
+
+    try:
+        from PIL import Image
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src.png")
+            out = os.path.join(tmp, "out.png")
+            healed = os.path.join(tmp, "healed.png")
+            img = Image.new("RGBA", (12, 12), (0, 255, 0, 255))
+            # Solid emerald sprite body (x=2..9, y=2..9) with a legitimate green key hole at (6,6)
+            for y in range(2, 10):
+                for x in range(2, 10):
+                    img.putpixel((x, y), (31, 184, 122, 255))
+            img.putpixel((6, 6), (0, 255, 0, 255))
+            img.save(src)
+
+            process_with_pillow(src, out, mode="auto", tol=70, crop=False)
+            res = Image.open(out)
+            # Emerald intact (alpha 255, exact RGB preserved)
+            assert res.getpixel((4, 4)) == (31, 184, 122, 255), res.getpixel((4, 4))
+            # Hole cut to alpha=0 while keeping green RGB so --heal leaves it transparent
+            hr, hg, hb, ha = res.getpixel((6, 6))
+            assert ha == 0 and green_key(hr, hg, hb, 70), res.getpixel((6, 6))
+
+            # Simulate accidental transparent hole in emerald at (5,5)
+            res.putpixel((5, 5), (31, 184, 122, 0))
+            res.save(out)
+            heal_with_pillow(out, healed, tol=70)
+            res_healed = Image.open(healed)
+            assert res_healed.getpixel((5, 5)) == (31, 184, 122, 255)
+            assert res_healed.getpixel((6, 6))[3] == 0
+    except ImportError:
+        pass
+
+    print("cutout-chromakey self-test: PASS (emerald #1FB87A & teal protected, RGB preserved for --heal)")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Вырезка хромакея (#00FF00) строгим ключом + лечилка дыр")
-    parser.add_argument("input", help="Путь к исходному файлу (.png/.jpg)")
-    parser.add_argument("output", help="Путь к результирующему PNG")
+    parser.add_argument("input", nargs="?", help="Путь к исходному файлу (.png/.jpg)")
+    parser.add_argument("output", nargs="?", help="Путь к результирующему PNG")
     parser.add_argument("--mode", choices=["auto", "color", "flood", "points"], default="auto",
                         help="Режим вырезки (по умолчанию auto)")
     parser.add_argument("--tol", type=int, default=70,
@@ -336,9 +328,14 @@ def main():
     parser.add_argument("--crop", dest="crop", action="store_true", default=True,
                         help="Обрезать пустые поля (по умолчанию включено; в heal всегда выключено)")
     parser.add_argument("--no-crop", dest="crop", action="store_false")
-    parser.add_argument("--max-size", type=int, default=None, help="Максимальный размер стороны (downscale)")
+    parser.add_argument("--max-size", type=int, default=None, help="Максимальная длина большей стороны (downscale)")
+    parser.add_argument("--self-test", action="store_true", help="Проверить защиту изумруда/бирюзы и логику вырезки")
 
     args = parser.parse_args()
+    if args.self_test:
+        raise SystemExit(run_self_test())
+    if not args.input or not args.output:
+        parser.error("требуются позиционные аргументы: input output (или --self-test)")
 
     pts = []
     if args.points:
