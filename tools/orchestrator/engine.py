@@ -271,24 +271,38 @@ class OrchestratorEngine:
         phases_path = self.repo_root / "docs" / "product" / "PHASES.md"
         phases_doc = phases_path.read_text(encoding="utf-8") if phases_path.exists() else ""
         _, tree_out = run_cmd(["git", "ls-files"], self.repo_root)
-        sys_p, user_p = build_reviewer_plan_prompts(
-            self.repo_root, phases_doc, tree_out[:8000], completed_missions
-        )
-        models, _, _, _ = self._pick_models_for_role("reviewer")
-        res = self.client.invoke(
-            role="reviewer_plan",
-            role_kind="reviewer",
-            card_id="PLAN",
-            models=models,
-            system_prompt=sys_p,
-            user_prompt=user_p,
-            prefer_batch=self._prefer_batch(),
-        )
-        payload = extract_json_payload(res.content)
-        mission = payload.get("mission") or payload
-        if not isinstance(mission, dict) or "cards" not in mission:
-            raise ValueError("Reviewer plan response missing 'mission.cards'")
-        return mission
+        validation_feedback = ""
+        for _ in range(2):
+            sys_p, user_p = build_reviewer_plan_prompts(
+                self.repo_root,
+                phases_doc,
+                tree_out[:8000],
+                completed_missions,
+                roles_cfg=self.roles_cfg,
+                validation_feedback=validation_feedback,
+            )
+            models, _, _, _ = self._pick_models_for_role("reviewer")
+            res = self.client.invoke(
+                role="reviewer_plan",
+                role_kind="reviewer",
+                card_id="PLAN",
+                models=models,
+                system_prompt=sys_p,
+                user_prompt=user_p,
+                prefer_batch=self._prefer_batch(),
+            )
+            payload = extract_json_payload(res.content)
+            mission = payload.get("mission") or payload
+            if not isinstance(mission, dict) or "cards" not in mission:
+                validation_feedback = "Response missing 'mission.cards' dict"
+                continue
+            errs, _ = validate_mission(
+                mission, self.models_cfg, self.roles_cfg, enforce_executable_contract=True
+            )
+            if not errs:
+                return mission
+            validation_feedback = "; ".join(errs)
+        raise ValueError(f"Reviewer plan failed validation: {validation_feedback}")
 
     def _run_b0_rehearsal(
         self, mission: dict[str, Any], state: dict[str, Any]
@@ -727,18 +741,46 @@ class OrchestratorEngine:
                 )
                 aud_json = extract_json_payload(aud_res.content)
 
-                if aud_json.get("feedback"):
-                    self._resolve_feedback_with_reviewer(
-                        mission, card, f"auditor:{cid}", aud_json["feedback"], state
-                    )
-
                 verdict = str(aud_json.get("verdict", "pass")).lower()
                 findings = aud_json.get("blocking_findings") or []
 
-                if verdict == "owner":
-                    self.wt_mgr.cleanup_card_branches(cid, max_attempts)
-                    cstate["status"] = "BLOCKED_WAIT_OWNER"
-                    return STATUS_BLOCKED_WAIT_OWNER, f"Auditor requested Owner on {cid}"
+                # Auditor NEVER bypasses Reviewer straight to Owner/Master!
+                if verdict in {"owner", "escalate_reviewer"}:
+                    esc_fb = aud_json.get("feedback") or {
+                        "kind": "physical_blocker_check",
+                        "message": f"Auditor escalated {cid} with findings={findings}",
+                    }
+                    res_type, ans_text = self._resolve_feedback_with_reviewer(
+                        mission, card, f"auditor:{cid}", esc_fb, state
+                    )
+                    if res_type == "physical_blocker":
+                        self.wt_mgr.cleanup_card_branches(cid, max_attempts)
+                        cstate["status"] = "BLOCKED_WAIT_OWNER"
+                        return STATUS_BLOCKED_WAIT_OWNER, ans_text
+                    # Reviewer resolved it inside the project -> rework/continue under Reviewer's instruction
+                    self.wt_mgr.commit_wip(wt, f"wip({cid}): attempt {attempt} after reviewer resolution")
+                    prev_branch = wt.branch
+                    previous_findings = findings or [
+                        {
+                            "id": f"REV-A{attempt}",
+                            "file": "(card)",
+                            "symptom": "Auditor escalated to Reviewer",
+                            "failing_check": "reviewer_resolution",
+                            "required_fix": ans_text,
+                        }
+                    ]
+                    prior_feedback = f"Reviewer resolved Auditor escalation: {ans_text}"
+                    state["rework_total"] = state.get("rework_total", 0) + 1
+                    continue
+
+                if aud_json.get("feedback"):
+                    res_type, ans_text = self._resolve_feedback_with_reviewer(
+                        mission, card, f"auditor:{cid}", aud_json["feedback"], state
+                    )
+                    if res_type == "physical_blocker":
+                        self.wt_mgr.cleanup_card_branches(cid, max_attempts)
+                        cstate["status"] = "BLOCKED_WAIT_OWNER"
+                        return STATUS_BLOCKED_WAIT_OWNER, ans_text
 
                 if verdict == "pass" or (verdict == "rework" and not findings):
                     sha = self.wt_mgr.commit_and_merge(wt, f"{cid}: verified (attempt {attempt})")
@@ -847,7 +889,27 @@ class OrchestratorEngine:
         aud_json = extract_json_payload(res.content)
         verdict = str(aud_json.get("verdict", "pass")).lower()
         findings = aud_json.get("blocking_findings") or []
-        if verdict == "owner" or (verdict == "rework" and findings):
+        if verdict in {"owner", "escalate_reviewer"}:
+            esc_fb = aud_json.get("feedback") or {
+                "kind": "physical_blocker_check",
+                "message": f"Audit card {cid} escalated with findings={findings}",
+            }
+            res_type, ans_text = self._resolve_feedback_with_reviewer(
+                mission, card, f"auditor:{cid}", esc_fb, state
+            )
+            if res_type == "physical_blocker":
+                cstate["status"] = "BLOCKED_WAIT_OWNER"
+                return STATUS_BLOCKED_WAIT_OWNER, ans_text
+            # Reviewer resolved escalation (e.g. updated oracle or answered); re-verify oracle
+            re_cmds = [str(x).strip() for x in (card.get("oracle") or []) if str(x).strip()]
+            ok2, res2 = self._run_card_oracles(self.repo_root, re_cmds)
+            if not ok2:
+                cstate["status"] = "BLOCKED_WAIT_OWNER"
+                return STATUS_BLOCKED_WAIT_OWNER, f"Audit card {cid} oracle failed after Reviewer resolution: {res2}"
+            cstate["status"] = "Done"
+            card["status"] = "Done"
+            return "Done", f"audit resolved by Reviewer: {ans_text}"
+        if verdict == "rework" and findings:
             cstate["status"] = "BLOCKED_WAIT_OWNER"
             return STATUS_BLOCKED_WAIT_OWNER, f"Audit card {cid} returned {verdict}: {findings}"
         cstate["status"] = "Done"

@@ -635,6 +635,93 @@ def test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg: dict
     assert res.mode == "sync" and sync_called["n"] == 1
 
 
+def test_auditor_cannot_bypass_reviewer_to_owner(
+    models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
+) -> None:
+    """Auditor verdict 'escalate_reviewer' / 'owner' MUST go to Reviewer, NEVER directly to Owner/Master."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+        mission = {
+            "id": "M-ESC-REV",
+            "title": "Auditor escalates to Reviewer only",
+            "status": "Ready",
+            "criteria": {"c1": "worker module"},
+            "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 -c \"import apps.worker.esc\""],
+            "cards": [
+                {
+                    "id": "K1",
+                    "kind": "executor",
+                    "role": "bootstrap_workspace_engineer",
+                    "covers": ["c1"],
+                    "depends_on": [],
+                    "allowed_paths": ["apps/worker/**"],
+                    "oracle": ["python3 -c \"import apps.worker.esc\""],
+                    "negative_case": "Missing module fails",
+                    "prompt": "Create apps/worker/esc.py",
+                    "status": "Queued",
+                }
+            ],
+        }
+        aud_calls = {"n": 0}
+        rev_fb_calls = {"n": 0}
+
+        def handler_resolved(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                val = 2 if rev_fb_calls["n"] > 0 else 1
+                return {
+                    "status": "ready_for_oracle",
+                    "files": [{"path": "apps/worker/esc.py", "content": f"VAL = {val}\n"}],
+                }
+            if c["role"] == "auditor":
+                aud_calls["n"] += 1
+                if aud_calls["n"] == 1:
+                    return {
+                        "verdict": "escalate_reviewer",
+                        "blocking_findings": [],
+                        "feedback": {"kind": "physical_blocker_check", "message": "Need VAL=2?"},
+                    }
+                return {"verdict": "pass", "blocking_findings": []}
+            if c["role"] == "reviewer_feedback":
+                rev_fb_calls["n"] += 1
+                return {"resolution": "answer", "answer": "Use VAL=2 inside repo; not a physical blocker."}
+            if c["role"] == "reviewer_final":
+                return {"verdict": "ACCEPTED", "summary_for_owner": "Done."}
+            raise AssertionError(f"Unexpected {c['role']}")
+
+        client1 = MockClient(models_cfg, handler_resolved)
+        eng1 = OrchestratorEngine(repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client1)
+        out1 = eng1.run_single_mission(mission=copy.deepcopy(mission))
+        assert out1.status == STATUS_ACCEPTED_WAIT_OWNER, out1.summary
+        assert rev_fb_calls["n"] == 1
+        assert "VAL = 2" in (repo / "apps" / "worker" / "esc.py").read_text(encoding="utf-8")
+
+        # Case B: Only when Reviewer explicitly returns physical_blocker does it stop at BLOCKED_WAIT_OWNER
+        def handler_physical(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                return {
+                    "status": "ready_for_oracle",
+                    "files": [{"path": "apps/worker/esc.py", "content": "VAL = 1\n"}],
+                }
+            if c["role"] == "auditor":
+                return {
+                    "verdict": "owner",  # even legacy 'owner' from Auditor must route through Reviewer!
+                    "blocking_findings": [],
+                    "feedback": {"kind": "physical_blocker_check", "message": "Missing hardware token"},
+                }
+            if c["role"] == "reviewer_feedback":
+                return {"resolution": "physical_blocker", "blocker_reason": "Master must plug in physical token."}
+            raise AssertionError(f"Unexpected {c['role']}")
+
+        repo2 = _init_temp_git_repo(Path(td) / "r2")
+        client2 = MockClient(models_cfg, handler_physical)
+        eng2 = OrchestratorEngine(repo_root=repo2, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client2)
+        out2 = eng2.run_single_mission(mission=copy.deepcopy(mission))
+        assert out2.status == STATUS_BLOCKED_WAIT_OWNER
+        assert "physical token" in out2.summary
+        assert any(c["role"] == "reviewer_feedback" for c in client2.calls)
+
+
 def main() -> int:
     models_cfg = load_json(ORCH_DIR / "models.json")
     roles_cfg = load_json(ORCH_DIR / "roles.json")
@@ -647,11 +734,12 @@ def main() -> int:
     test_empty_final_oracle_and_empty_diff_fail(models_cfg, roles_cfg)
     test_audit_cross_family_and_need_files_and_daily_cap(models_cfg, roles_cfg)
     test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg)
+    test_auditor_cannot_bypass_reviewer_to_owner(models_cfg, roles_cfg)
     print(
-        "test_engine: PASS (9/9 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "test_engine: PASS (10/10 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
         "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
         "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
-        "Claude temperature omission + zero-double-spend batch)"
+        "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor)"
     )
     return 0
 
