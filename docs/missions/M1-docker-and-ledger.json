@@ -6,7 +6,7 @@
   "criteria": {
     "c1": "Docker Compose (PostgreSQL 16 + Redis) + idempotent DB migrations",
     "c2": "Pure integer 5% (2%/3%/referral) math & conservation invariant in packages/domain",
-    "c3": "ACID double-entry ledger (Vault, Pocket, business_cashbox, escrow_*, tax_obligations) + concurrency/idempotency tests",
+    "c3": "ACID double-entry ledger (append-only & SUM(delta)=0 DB triggers, request_hash conflict 409, reconcile_ledger, concurrency tests)",
     "c4": "apps/api Bearer dev-auth + apps/web shell showing Vault/Pocket",
     "c5": "B0 oracle rehearsal, worker stub healthcheck, and orchestrator/typecheck pass"
   },
@@ -48,7 +48,7 @@
       "risk": "economy",
       "gate": "G2",
       "covers": ["c1", "c2", "c3"],
-      "depends_on": ["B0"],
+      "depends_on": ["A0"],
       "allowed_paths": ["packages/domain/**", "packages/db/**"],
       "status": "Queued"
     },
@@ -71,7 +71,7 @@
       "tier": "standard",
       "gate": "G1",
       "covers": ["c4"],
-      "depends_on": ["B0"],
+      "depends_on": ["A0"],
       "allowed_paths": ["apps/web/**"],
       "status": "Queued"
     },
@@ -91,7 +91,7 @@
       "role": "integration_migration_auditor",
       "gate": "G2",
       "covers": ["all"],
-      "depends_on": ["K1", "K2", "K3"],
+      "depends_on": ["A0", "K1", "K2", "K3", "A1"],
       "allowed_paths": ["docs/evidence/**"],
       "status": "Queued"
     }

@@ -4,27 +4,29 @@
 
 ## Намерение
 
-Поднять воспроизводимый локальный `pnpm` монорепозиторий (`web`, `api`, `worker`,
-`PostgreSQL 16`, `Redis`) и проверить на реальной БД целочисленную двойную запись
-(`Vault`, `Pocket`, `business_cashbox`, `escrow_*`, `tax_obligations`),
-`idempotency_key`, инвариант комиссии `2%/3%` и базовый `dev-auth` (Bearer token)
-в связке с обкаткой процесса на `B0`.
+Локальный технический эксперимент без реальных денег: поднять воспроизводимый
+`pnpm` монорепозиторий (`web`, `api`, `worker`, `PostgreSQL 16`, `Redis`) и
+доказать на реальной БД целочисленную двойную запись (`Vault`, `Pocket`,
+`business_cashbox`, `escrow_*`, `tax_obligations`), БД-триггеры целостности,
+`idempotency_key + request_hash`, инвариант комиссии `2%/3%` и базовый `dev-auth`
+(Bearer token) вместе с обкаткой процесса на `B0`/`A0`.
 
 ## Контекст и зависимости
 
 - Принятые правила и blueprint-ы:
   - `docs/architecture/TECH-STACK.md` (`FMC-D-005`)
-  - `docs/architecture/LEDGER-BLUEPRINT.md` (`FMC-D-016`, `FMC-D-017`, `FMC-D-019`)
-  - `docs/architecture/AUTH-AND-TMA.md` (`FMC-D-008`, `FMC-D-016`, `FMC-D-019`)
-  - `docs/process/DECISIONS.md` (`FMC-D-001`…`FMC-D-019`)
+  - `docs/architecture/LEDGER-BLUEPRINT.md` (`FMC-D-016`, `FMC-D-017`, `FMC-D-019`, `FMC-D-020`)
+  - `docs/architecture/AUTH-AND-TMA.md` (`FMC-D-008`, `FMC-D-016`, `FMC-D-019`, `FMC-D-020`)
+  - `docs/process/DECISIONS.md` (`FMC-D-001`…`FMC-D-020`)
 - Нужен независимый reviewer: да (`Economy & Security Auditor` + `Integration & Migration Auditor`,
   семейство `google` для изоляции от `deepseek`/`anthropic`/`openai`).
 
 ## Инварианты
 
-- Суммы только в целых `BIGINT` (`bigint`), `balance >= 0` для всех игровых/коммерческих счетов.
-- Запрет прямого `UPDATE balance` в обход `ledger_entries` + `ledger_postings`.
-- Повторная доставка команды с тем же `idempotency_key` возвращает прежний результат без повторного списания.
+- Суммы только в целых `BIGINT` (`bigint`), `cached_balance >= 0` (`CHECK` в БД для всех игровых/коммерческих счетов).
+- Запрет прямого `UPDATE balance` и append-only защита (`BEFORE UPDATE OR DELETE` триггер на `ledger_entries` и `ledger_postings`).
+- Двойная запись (`SUM(delta) == 0`) проверяется в PostgreSQL `DEFERRABLE` constraint-триггером на каждой проводке и функцией сверки `reconcile_ledger()`.
+- Повтор с тем же `idempotency_key` и тем же `request_hash` возвращает прежний результат без повторного списания; повтор с **другим** `request_hash` → ошибка **`409 idempotency_key_conflict`**.
 - `packages/domain` не импортирует HTTP/UI/DB/Redis SDK.
 - `dev-auth` блокируется при старте, если `NODE_ENV=production` или `ALLOW_DEV_AUTH !== "true"`.
 
@@ -34,7 +36,7 @@
 |---|---|---|---|
 | c1 | Чистый локальный Docker-контур поднимает PostgreSQL 16 + Redis и прогоняет миграции с нуля | `docker compose up -d --wait && pnpm --filter @fmc/db migrate` | Повторный прогон миграций идемпотентен без ошибок и потери данных |
 | c2 | Целочисленный расчёт комиссии `5%` (`2%/3%/referral`) и закон сохранения суммы работают в `packages/domain` | `pnpm --filter @fmc/domain test` | Отрицательные/нулевые суммы и переполнение отклоняются |
-| c3 | Двойная запись в PostgreSQL (`Vault`, `Pocket`, `business_cashbox`, `escrow_*`, `tax_obligations`) выдерживает гонку и повторный `idempotency_key` | `pnpm --filter @fmc/db test` (concurrent `Promise.all` + replay) | Недостаток баланса не уводит счёт `< 0` и не меняет баланс при rollback |
+| c3 | Двойная запись в PostgreSQL (`append-only` и `SUM(delta)=0` триггеры, `request_hash`, `reconcile_ledger()`) выдерживает гонку на последние средства и повтор после таймаута | `pnpm --filter @fmc/db test` (concurrent `Promise.all`, replay, `reconcile_ledger()`) | Нехватка баланса (`< 0`), попытка `UPDATE/DELETE` истории, несбалансированная проводка и конфликт `idempotency_key` с другим payload (`409`) отклоняются с полным rollback |
 | c4 | `apps/api` и `apps/web` поднимают сквозной `dev-auth` (Bearer access/refresh token) + healthcheck с показом `Vault`/`Pocket` | `pnpm --filter @fmc/api test && pnpm --filter @fmc/web build` | В `NODE_ENV=production` запрос `dev-auth` отклонён (`403`/`disabled`) |
 | c5 | Оракул `B0` и шаблонный `apps/worker` проходят статику, healthcheck и `typecheck` | `python3 tools/orchestrator/orchestrator.py --check && pnpm typecheck` | Негативные инварианты в `--self-test` и невалидный контракт/тип завершаются с `rc != 0` |
 
@@ -69,14 +71,14 @@ external approval (if needed): не требуется (всё локально,
 
 ## Карточки
 
-См. машиночитаемый манифест `docs/missions/M1-docker-and-ledger.json`:
+См. машиночитаемый манифест `docs/missions/M1-docker-and-ledger.json` (запуск на данном этапе: ручной/полуавтоматический через `git worktree` + API после сухой репетиции на тестовом репо с `:free`):
 - `B0` (`bootstrap_workspace_engineer`) — репетиция оракула и базовый каркас монорепозитория (`compose.yaml`, `pnpm`, `packages/contracts`, `apps/worker`);
-- `A0` (`integration_migration_auditor`, `google`) — независимая проверка оракула `B0` до запуска `K1/K3`;
-- `K1` (`ledger_economy_engineer`) — `packages/domain` + `packages/db` (`ledger_accounts`, `tax_obligations`, `users`/`auth_identities`, конкурентные тесты);
+- `A0` (`integration_migration_auditor`, `google`) — независимая проверка оракула `B0`; **`K1` и `K3` зависят от `A0`** (не стартуют до прохождения `A0`);
+- `K1` (`ledger_economy_engineer`) — `packages/domain` + `packages/db` (`ledger_accounts`, триггеры БД, `tax_obligations`, `users`/`auth_identities`, конкурентные тесты);
 - `K2` (`backend_auth_engineer`) — `apps/api` (`Bearer/refresh` + `dev-auth` + endpoint балансов);
 - `K3` (`pixijs_world_ui_engineer`) — `apps/web` минимальная оболочка входа и отображения `Vault`/`Pocket`;
 - `A1` (`economy_security_auditor`, `google`) — кросс-семейный аудит экономики/безопасности `K1` и `K2`;
-- `A2` (`integration_migration_auditor`, `google`) — финальный сквозной аудит и чистый прогон `G2` по `all` (`c1..c5`).
+- `A2` (`integration_migration_auditor`, `google`) — финальный сквозной аудит после `A0, K1, K2, K3, A1` и чистый прогон `G2` по `all` (`c1..c5`).
 
 ## Финальный оракул
 
