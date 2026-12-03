@@ -165,13 +165,14 @@ def test_happy_path_and_batch_vs_vision_routing(models_cfg: dict[str, Any], role
                 assert len(c["image_paths"]) == 1
                 return {"verdict": "pass", "blocking_findings": []}
             if c["role"] == "reviewer_final":
-                assert c["mode"] == "batch", "Reviewer final acceptance MUST use batch in production!"
+                assert c["mode"] == "sync", "Reviewer uses sync+cache in sequential pipeline (D-3)!"
                 return {"verdict": "ACCEPTED", "summary_for_owner": "Всё готово и проверено."}
             raise AssertionError(f"Unexpected role {c['role']}")
 
         client = MockClient(models_cfg, handler)
-        # Ensure never_batch_models guard works
+        # Ensure never_batch_models guard & D-3 Reviewer sync rule work
         assert not client.should_use_batch("auditor", "deepseek/deepseek-v4.1-flash-1017", False, True)
+        assert not client.should_use_batch("reviewer", "anthropic/claude-opus-5.5", False, True)
         assert client.should_use_batch("auditor", "google/gemini-4-neon", False, True)
 
         eng = OrchestratorEngine(
@@ -236,7 +237,7 @@ def test_feedback_to_reviewer_and_empty_findings_pass(models_cfg: dict[str, Any]
             "status": "Ready",
             "criteria": {"c1": "ok"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
-            "final_oracle": ["python3 -c \"import apps.worker.ok\""],
+            "final_oracle": ["python3 -m py_compile apps/worker/ok.py"],
             "cards": [
                 {
                     "id": "K1",
@@ -245,7 +246,7 @@ def test_feedback_to_reviewer_and_empty_findings_pass(models_cfg: dict[str, Any]
                     "covers": ["c1"],
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
-                    "oracle": ["python3 -c \"import apps.worker.ok\""],
+                    "oracle": ["python3 -m py_compile apps/worker/ok.py"],
                     "negative_case": "Missing module fails import",
                     "prompt": "Make worker ok",
                     "status": "Queued",
@@ -292,7 +293,7 @@ def test_escalation_claim_freeze_and_3rd_family_arbiter(models_cfg: dict[str, An
             "status": "Ready",
             "criteria": {"c1": "ok"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
-            "final_oracle": ["python3 -c \"import apps.worker.arb\""],
+            "final_oracle": ["python3 -m py_compile apps/worker/arb.py"],
             "cards": [
                 {
                     "id": "K1",
@@ -302,7 +303,7 @@ def test_escalation_claim_freeze_and_3rd_family_arbiter(models_cfg: dict[str, An
                     "covers": ["c1"],
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
-                    "oracle": ["python3 -c \"import apps.worker.arb\""],
+                    "oracle": ["python3 -m py_compile apps/worker/arb.py"],
                     "negative_case": "Missing module fails import",
                     "prompt": "Create apps/worker/arb.py",
                     "status": "Queued",
@@ -360,7 +361,7 @@ def test_hard_stop_after_3_attempts(models_cfg: dict[str, Any], roles_cfg: dict[
             "status": "Ready",
             "criteria": {"c1": "ok"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
-            "final_oracle": ["python3 -c \"import apps.worker.fail_mod\""],
+            "final_oracle": ["python3 -m py_compile apps/worker/fail_mod.py"],
             "cards": [
                 {
                     "id": "K1",
@@ -370,7 +371,7 @@ def test_hard_stop_after_3_attempts(models_cfg: dict[str, Any], roles_cfg: dict[
                     "covers": ["c1"],
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
-                    "oracle": ["python3 -c \"import apps.worker.fail_mod\""],
+                    "oracle": ["python3 -m py_compile apps/worker/fail_mod.py"],
                     "negative_case": "Missing module fails import",
                     "prompt": "Create fail_mod",
                     "status": "Queued",
@@ -540,7 +541,7 @@ def test_audit_cross_family_and_need_files_and_daily_cap(
             "status": "Ready",
             "criteria": {"c1": "reads README"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
-            "final_oracle": ["python3 -c \"import apps.worker.rf\""],
+            "final_oracle": ["python3 -m py_compile apps/worker/rf.py"],
             "cards": [
                 {
                     "id": "K1",
@@ -549,7 +550,7 @@ def test_audit_cross_family_and_need_files_and_daily_cap(
                     "covers": ["c1"],
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
-                    "oracle": ["python3 -c \"import apps.worker.rf\""],
+                    "oracle": ["python3 -m py_compile apps/worker/rf.py"],
                     "negative_case": "Missing module fails",
                     "prompt": "Inspect README and write apps/worker/rf.py",
                     "status": "Queued",
@@ -602,7 +603,7 @@ def test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg: dict
     assert msgs[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
 
     sync_called = {"n": 0}
-    client._batch_capable_cache = {"anthropic/claude-opus-5.5"}
+    client._batch_capable_cache = {"google/gemini-4-neon"}
     # Case 1: BatchAcceptedExecutionError -> MUST propagate immediately (ZERO sync double-spend!)
     client.call_batch_single = lambda **kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
         BatchAcceptedExecutionError("batch-123", "batch accepted, failed downstream")
@@ -613,10 +614,10 @@ def test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg: dict
     )[1]
     try:
         client.invoke(
-            role="reviewer",
-            role_kind="reviewer",
+            role="auditor",
+            role_kind="auditor",
             card_id="C1",
-            models=["anthropic/claude-opus-5.5"],
+            models=["google/gemini-4-neon"],
             system_prompt="s",
             user_prompt="u",
             prefer_batch=True,
@@ -629,10 +630,10 @@ def test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg: dict
     # Case 2: BatchSubmitRejectedError -> cleanly falls back to call_sync!
     client.call_batch_single = lambda **kw: (_ for _ in ()).throw(BatchSubmitRejectedError("HTTP 400 rejected"))  # type: ignore[method-assign]
     res = client.invoke(
-        role="reviewer",
-        role_kind="reviewer",
+        role="auditor",
+        role_kind="auditor",
         card_id="C2",
-        models=["anthropic/claude-opus-5.5"],
+        models=["google/gemini-4-neon"],
         system_prompt="s",
         user_prompt="u",
         prefer_batch=True,
@@ -652,7 +653,7 @@ def test_auditor_cannot_bypass_reviewer_to_owner(
             "status": "Ready",
             "criteria": {"c1": "worker module"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
-            "final_oracle": ["python3 -c \"import apps.worker.esc\""],
+            "final_oracle": ["python3 -m py_compile apps/worker/esc.py"],
             "cards": [
                 {
                     "id": "K1",
@@ -661,7 +662,7 @@ def test_auditor_cannot_bypass_reviewer_to_owner(
                     "covers": ["c1"],
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
-                    "oracle": ["python3 -c \"import apps.worker.esc\""],
+                    "oracle": ["python3 -m py_compile apps/worker/esc.py"],
                     "negative_case": "Missing module fails",
                     "prompt": "Create apps/worker/esc.py",
                     "status": "Queued",
@@ -766,7 +767,7 @@ def test_branch_safety_delete_paths_audit_diff_resume_and_truncation(
             "status": "Ready",
             "criteria": {"c1": "replace stale with clean.py"},
             "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
-            "final_oracle": ["python3 -c \"import apps.worker.clean\""],
+            "final_oracle": ["python3 -m py_compile apps/worker/clean.py"],
             "cards": [
                 {
                     "id": "K1",
@@ -775,7 +776,7 @@ def test_branch_safety_delete_paths_audit_diff_resume_and_truncation(
                     "covers": ["c1"],
                     "depends_on": [],
                     "allowed_paths": ["apps/worker/**"],
-                    "oracle": ["python3 -c \"import apps.worker.clean\""],
+                    "oracle": ["python3 -m py_compile apps/worker/clean.py"],
                     "negative_case": "Missing clean fails",
                     "prompt": "Remove stale.py and create clean.py",
                     "status": "Queued",
@@ -787,7 +788,7 @@ def test_branch_safety_delete_paths_audit_diff_resume_and_truncation(
                     "covers": ["all"],
                     "depends_on": ["K1"],
                     "allowed_paths": ["docs/evidence/**"],
-                    "oracle": ["python3 -c \"import apps.worker.clean\""],
+                    "oracle": ["python3 -m py_compile apps/worker/clean.py"],
                     "negative_case": "Audit fails if clean missing",
                     "prompt": "Audit K1 diff",
                     "status": "Queued",
@@ -861,6 +862,135 @@ def test_branch_safety_delete_paths_audit_diff_resume_and_truncation(
         assert not fail_client.should_use_batch("auditor", "google/gemini-4-neon", False, True)
 
 
+def test_audit_hardening_d1_d2_d6_d7_d9(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> None:
+    import os
+    from prompts import read_existing_allowed_files
+    from worktree import WorktreeManager, run_oracle_cmd, validate_safe_command
+
+    # D-1: allowlist & inline-eval ban & secret stripping
+    for bad in (
+        "echo ok && rm -rf /",
+        "curl https://evil.example",
+        "python3 .env.local",
+        "git push origin main",
+        'python3 -c "print(1)"',
+        'node -e "console.log(1)"',
+    ):
+        try:
+            validate_safe_command(bad)
+            raise AssertionError(f"Expected ValueError for {bad}")
+        except ValueError:
+            pass
+    old_secret = os.environ.get("OPENROUTER_API_KEY")
+    os.environ["OPENROUTER_API_KEY"] = "sk-test-secret-xyz"
+    try:
+        with tempfile.TemporaryDirectory() as td_sec:
+            chk = Path(td_sec) / "chk_env.py"
+            chk.write_text("import os\nprint(os.environ.get('OPENROUTER_API_KEY', 'STRIPPED'))\n", encoding="utf-8")
+            rc, out = run_oracle_cmd(f"python3 {chk.as_posix()}", Path(td_sec))
+            assert rc == 0 and "STRIPPED" in out and "sk-test-secret-xyz" not in out, out
+    finally:
+        if old_secret is None:
+            os.environ.pop("OPENROUTER_API_KEY", None)
+        else:
+            os.environ["OPENROUTER_API_KEY"] = old_secret
+
+    # D-7: node_modules & binaries skipped by read_existing_allowed_files
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "apps" / "web" / "src").mkdir(parents=True)
+        (root / "apps" / "web" / "node_modules" / "pkg").mkdir(parents=True)
+        (root / "apps" / "web" / "src" / "main.ts").write_text("export const OK = 1;\n", encoding="utf-8")
+        (root / "apps" / "web" / "src" / "sprite.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00")
+        (root / "apps" / "web" / "node_modules" / "pkg" / "index.js").write_text("NOPE\n", encoding="utf-8")
+        blob = read_existing_allowed_files(root, ["apps/web/**"])
+        assert "main.ts" in blob and "NOPE" not in blob and "sprite.png" not in blob
+
+        # D-6: post-oracle scope violation detected
+        repo = _init_temp_git_repo(root / "repo")
+        wtm = WorktreeManager(repo)
+        wt = wtm.create("K9", 1)
+        (wt.path / "outside_oracle_file.txt").write_text("oops\n", encoding="utf-8")
+        try:
+            wtm.verify_worktree_scope(wt, ["apps/worker/**"])
+            raise AssertionError("Expected post-oracle scope violation")
+        except PermissionError as exc:
+            assert "post-oracle" in str(exc)
+        wtm.remove_path(wt.path, wt.branch)
+
+    # D-9: model telemetry in owner report
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+        mission = {
+            "id": "M-TEL",
+            "title": "Telemetry check",
+            "status": "Ready",
+            "criteria": {"c1": "ok"},
+            "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 --version"],
+            "cards": [
+                {
+                    "id": "K1",
+                    "kind": "executor",
+                    "role": "bootstrap_workspace_engineer",
+                    "covers": ["c1"],
+                    "depends_on": [],
+                    "allowed_paths": ["apps/worker/**"],
+                    "oracle": ["python3 --version"],
+                    "negative_case": "fails",
+                    "prompt": "ok",
+                    "status": "Queued",
+                }
+            ],
+        }
+
+        def h(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                return {"status": "ready_for_oracle", "files": [{"path": "apps/worker/t.py", "content": "X = 1\n"}]}
+            if c["role"] == "auditor":
+                return {"verdict": "pass", "blocking_findings": []}
+            if c["role"] == "reviewer_final":
+                return {"verdict": "ACCEPTED", "summary_for_owner": "Telemetry ok."}
+            raise AssertionError(c["role"])
+
+        client = MockClient(models_cfg, h)
+        eng = OrchestratorEngine(repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client)
+        out = eng.run_single_mission(mission=mission)
+        assert out.report_path is not None
+        rep_txt = out.report_path.read_text(encoding="utf-8")
+        assert "Model telemetry (D-9)" in rep_txt and "cost=`$" in rep_txt
+
+    # D-2: verify_models_against_live detects drift and passes when matching
+    vc = OpenRouterClient(api_key="k", models_cfg=models_cfg)
+    vc.fetch_models = lambda: [  # type: ignore[method-assign]
+        {"id": "openai/gpt-6-luna", "pricing": {"prompt": "1e-7", "completion": "5e-7"}, "context_length": 1050000},
+        {"id": "deepseek/deepseek-v4.1-flash-1017", "pricing": {"prompt": "2e-8", "completion": "2e-7"}, "context_length": 1048576},
+        {"id": "anthropic/claude-haiku-5.5", "pricing": {"prompt": "1e-6", "completion": "5e-6"}, "context_length": 1000000},
+        {"id": "anthropic/claude-sonnet-5.5", "pricing": {"prompt": "2e-6", "completion": "1e-5"}, "context_length": 1000000},
+        {"id": "anthropic/claude-opus-5.5", "pricing": {"prompt": "4e-6", "completion": "2e-5"}, "context_length": 1000000},
+        {"id": "openai/gpt-6.2-sol", "pricing": {"prompt": "2e-6", "completion": "1e-5"}, "context_length": 1050000},
+        {"id": "openai/gpt-6.2-sol:batch", "pricing": {"prompt": "1e-6", "completion": "5e-6"}, "context_length": 1050000},
+        {"id": "google/gemini-4-neon", "pricing": {"prompt": "3e-6", "completion": "1.5e-5"}, "context_length": 1048576},
+        {"id": "google/gemini-4-neon:batch", "pricing": {"prompt": "1.5e-6", "completion": "7.5e-6"}, "context_length": 1048576},
+        {"id": "google/gemini-4-hydrogen", "pricing": {"prompt": "1.5e-6", "completion": "7.5e-6"}, "context_length": 1048576},
+        {"id": "anthropic/claude-sonnet-5.5:batch", "pricing": {"prompt": "1e-6", "completion": "5e-6"}, "context_length": 1000000},
+        {"id": "anthropic/claude-opus-5.5:batch", "pricing": {"prompt": "2e-6", "completion": "1e-5"}, "context_length": 1000000},
+        {"id": "openai/gpt-6.2-astra", "pricing": {"prompt": "8e-6", "completion": "4e-5"}, "context_length": 1050000},
+        {"id": "openai/gpt-6.2-astra:batch", "pricing": {"prompt": "4e-6", "completion": "2e-5"}, "context_length": 1050000},
+        {"id": "anthropic/claude-fable-5.2:batch", "pricing": {"prompt": "4e-6", "completion": "2e-5"}, "context_length": 1000000},
+    ]
+    issues, rows = vc.verify_models_against_live()
+    assert not issues, f"Unexpected verify_models issues: {issues}"
+    assert len(rows) >= 10
+    # Negative test: price drift > 20% detected
+    vc_drift = OpenRouterClient(api_key="k", models_cfg=models_cfg)
+    vc_drift.fetch_models = lambda: [  # type: ignore[method-assign]
+        {"id": "openai/gpt-6-luna", "pricing": {"prompt": "5e-7", "completion": "2e-6"}, "context_length": 1050000},
+    ]
+    d_issues, _ = vc_drift.verify_models_against_live()
+    assert any("drift" in x for x in d_issues), d_issues
+
+
 def main() -> int:
     models_cfg = load_json(ORCH_DIR / "models.json")
     roles_cfg = load_json(ORCH_DIR / "roles.json")
@@ -875,12 +1005,14 @@ def main() -> int:
     test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg)
     test_auditor_cannot_bypass_reviewer_to_owner(models_cfg, roles_cfg)
     test_branch_safety_delete_paths_audit_diff_resume_and_truncation(models_cfg, roles_cfg)
+    test_audit_hardening_d1_d2_d6_d7_d9(models_cfg, roles_cfg)
     print(
-        "test_engine: PASS (11/11 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "test_engine: PASS (12/12 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
         "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
         "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
         "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor, "
-        "protected main safety + delete_paths + A1 real diff + --no-batch + --resume + length truncation)"
+        "protected main safety + delete_paths + A1 real diff + --no-batch + --resume + length truncation + "
+        "D-1/D-2/D-6/D-7/D-9)"
     )
     return 0
 

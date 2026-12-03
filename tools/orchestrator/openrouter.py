@@ -122,12 +122,15 @@ class UsageLedger:
         lock_path = self.daily_spend_path.with_suffix(".lock")
         lock_fh = lock_path.open("a+b")
         try:
-            try:
+            if os.name == "nt":
+                import msvcrt  # type: ignore[import-not-found]
+
+                lock_fh.seek(0)
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
                 import fcntl  # type: ignore[import-not-found]
 
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            except ImportError:
-                pass
             data: dict[str, float] = {}
             if self.daily_spend_path.exists():
                 try:
@@ -141,9 +144,15 @@ class UsageLedger:
             os.replace(tmp_path, self.daily_spend_path)
         finally:
             try:
-                import fcntl  # type: ignore[import-not-found]
+                if os.name == "nt":
+                    import msvcrt  # type: ignore[import-not-found]
 
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl  # type: ignore[import-not-found]
+
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             except Exception:
                 pass
             lock_fh.close()
@@ -235,6 +244,107 @@ class OpenRouterClient:
             if str(m.get("id", "")).endswith(":free")
             and not str(m.get("id", "")).startswith("~")
         )
+
+    def verify_models_against_live(self, tolerance_pct: float = 20.0) -> tuple[list[str], list[dict[str, Any]]]:
+        """Verify all models.json slugs and est_* prices against live GET /api/v1/models (D-2)."""
+        live = {str(m.get("id", "")): m for m in self.fetch_models()}
+        tiers = self.models_cfg.get("dev_tiers", {})
+        checks: list[tuple[str, str, bool, float | None, float | None]] = []
+
+        for tier_name in ("cheap", "standard", "critical", "reviewer"):
+            t = tiers.get(tier_name) or {}
+            is_batch = bool(t.get("prefer_batch_50pct"))
+            if t.get("primary"):
+                checks.append(
+                    (
+                        f"dev_tiers.{tier_name}.primary",
+                        str(t["primary"]),
+                        is_batch,
+                        t.get("est_input_per_1m_usd"),
+                        t.get("est_output_per_1m_usd"),
+                    )
+                )
+            for fk in ("fallback", "secondary_fallback", "escalation_ceiling"):
+                if t.get(fk):
+                    checks.append((f"dev_tiers.{tier_name}.{fk}", str(t[fk]), False, None, None))
+
+        for rk, rule in (tiers.get("audit_cross_family") or {}).items():
+            is_batch = bool(rule.get("prefer_batch_50pct"))
+            if rule.get("primary"):
+                checks.append(
+                    (
+                        f"audit_cross_family.{rk}.primary",
+                        str(rule["primary"]),
+                        is_batch,
+                        rule.get("est_input_per_1m_usd"),
+                        rule.get("est_output_per_1m_usd"),
+                    )
+                )
+            for fk in ("routine_primary", "fallback"):
+                if rule.get(fk):
+                    checks.append((f"audit_cross_family.{rk}.{fk}", str(rule[fk]), False, None, None))
+
+        arb = tiers.get("arbiter") or {}
+        for c in arb.get("candidates", []):
+            checks.append(
+                (
+                    "arbiter.candidate",
+                    str(c["model"]),
+                    bool(arb.get("prefer_batch_50pct")),
+                    c.get("est_batch_input_per_1m_usd"),
+                    c.get("est_batch_output_per_1m_usd"),
+                )
+            )
+        for c in arb.get("heavy_escalation", []):
+            checks.append(
+                (
+                    "arbiter.heavy",
+                    str(c["model"]),
+                    bool(arb.get("prefer_batch_50pct")),
+                    c.get("est_batch_input_per_1m_usd"),
+                    c.get("est_batch_output_per_1m_usd"),
+                )
+            )
+
+        ai_w = (self.models_cfg.get("game_runtime") or {}).get("ai_worker_openrouter") or {}
+        for gk in ("primary", "fallback"):
+            if ai_w.get(gk):
+                checks.append((f"game_runtime.ai_worker.{gk}", str(ai_w[gk]), False, None, None))
+
+        issues: list[str] = []
+        rows: list[dict[str, Any]] = []
+        for label, slug, expect_batch, est_in, est_out in checks:
+            lookup_id = f"{slug}:batch" if expect_batch and f"{slug}:batch" in live else slug
+            m = live.get(lookup_id)
+            if not m:
+                issues.append(f"{label}: model {slug!r} not found in live /api/v1/models")
+                continue
+            pr = m.get("pricing") or {}
+            live_in = round(float(pr.get("prompt") or 0.0) * 1_000_000, 6)
+            live_out = round(float(pr.get("completion") or 0.0) * 1_000_000, 6)
+            rows.append(
+                {
+                    "label": label,
+                    "slug": lookup_id,
+                    "est_in": est_in,
+                    "live_in": live_in,
+                    "est_out": est_out,
+                    "live_out": live_out,
+                    "ctx": m.get("context_length"),
+                }
+            )
+            for name, est_v, live_v in (("input", est_in, live_in), ("output", est_out, live_out)):
+                if est_v is None:
+                    continue
+                if live_v == 0 and est_v == 0:
+                    continue
+                denom = max(live_v, 1e-9)
+                diff_pct = abs(float(est_v) - live_v) / denom * 100.0
+                if diff_pct > tolerance_pct:
+                    issues.append(
+                        f"{label} ({lookup_id}) {name} drift {diff_pct:.1f}% > {tolerance_pct}%: config=${est_v} vs live=${live_v}"
+                    )
+        return issues, rows
 
     def should_use_batch(
         self,
@@ -510,9 +620,9 @@ class OpenRouterClient:
         last_submit_err = "No batch model accepted submit"
 
         for model in models:
-            use_cache_ctrl = model.startswith("anthropic/") or model.startswith("google/")
+            # Batch jobs have >=5-min/hour latency while ephemeral cache TTL is 5m; avoid +25% cache_write fee (D-8)
             messages = self._build_messages(
-                system_prompt, user_prompt, image_paths=None, enable_cache_control=use_cache_ctrl
+                system_prompt, user_prompt, image_paths=None, enable_cache_control=False
             )
             req_body: dict[str, Any] = {"messages": messages, "max_tokens": max_tokens}
             if temperature is not None and self._supports_temperature(model):
@@ -522,9 +632,6 @@ class OpenRouterClient:
                 "model": model,
                 "requests": [{"custom_id": custom_id, "body": req_body}],
             }
-            prov = self._provider_prefs(model, use_cache_ctrl)
-            if prov:
-                submit_payload["provider"] = prov
             submit_body = json.dumps(submit_payload).encode("utf-8")
             req = urllib.request.Request(
                 f"{self.BASE_URL}/batches",

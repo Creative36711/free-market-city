@@ -33,20 +33,58 @@ def read_context_files(repo_root: Path, rel_paths: list[str], max_chars_each: in
     return "\n\n".join(chunks)
 
 
+_SKIP_DIR_PARTS = {
+    ".git",
+    "node_modules",
+    ".artifacts",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    ".cache",
+}
+_BINARY_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".blend",
+    ".ogg",
+    ".mp3",
+    ".wav",
+    ".opus",
+    ".wasm",
+    ".zip",
+    ".gz",
+    ".pyc",
+    ".lock",
+}
+
+
 def read_existing_allowed_files(
     repo_root: Path,
     allowed_paths: list[str],
     max_total_chars: int = 24000,
 ) -> str:
-    """Pre-load existing tracked/workspace files matching card allowed_paths so Executor sees what it edits."""
+    """Pre-load existing tracked/workspace files matching card allowed_paths (skipping node_modules/binaries, D-7)."""
     chunks: list[str] = []
     used = 0
     for p in sorted(repo_root.rglob("*")):
         if not p.is_file():
             continue
-        rel = p.relative_to(repo_root).as_posix()
-        if rel.startswith((".git/", "node_modules/", ".artifacts/")):
+        rel_parts = set(p.relative_to(repo_root).parts)
+        if rel_parts & _SKIP_DIR_PARTS:
             continue
+        if p.suffix.lower() in _BINARY_SUFFIXES or p.name == "pnpm-lock.yaml":
+            continue
+        rel = p.relative_to(repo_root).as_posix()
         if not path_matches_allowed(rel, allowed_paths):
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
@@ -109,7 +147,10 @@ def build_reviewer_plan_prompts(
         "SLICING DISCIPLINE: Plan STRICTLY ONE next vertical mission (NEVER two). Slice executor cards narrowly "
         "(<= 5-8 files / ~400 LOC per card) so single-turn JSON generation never hits output limits. "
         "Every card MUST use a valid role from roles.json, stay within its allowed_write_globs, and declare non-empty "
-        "prompt, oracle, and negative_case.\n"
+        "prompt, oracle, and negative_case. NEVER name any card 'B0' (use 'K0', 'K1a', ...; B0 is the engine rehearsal).\n"
+        "COMMAND ALLOWLIST (D-1): All oracle, final_oracle, and rehearsal_checks commands MUST be individual safe commands "
+        "(pnpm/npm/node/python3/pytest/vitest/docker compose|ps/git status|diff|rev-parse) WITHOUT shell chaining "
+        "(&&, ||, ;, |, redirects, subshells, curl, rm, or reading .env*). Shared Docker stack: use 'fmc-local' (db+redis only).\n"
         "Return JSON:\n"
         "{\n"
         '  "mission": {\n'

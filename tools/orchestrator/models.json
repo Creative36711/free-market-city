@@ -27,7 +27,7 @@
       "est_input_per_1m_usd": 2.0,
       "est_cached_input_per_1m_usd": 0.1,
       "est_output_per_1m_usd": 10.0,
-      "note": "Sync + prompt cache avoids multi-hour batch latency on multi-turn tool loops; keep gpt-6.2-sol <=272K to avoid 2x input surcharge",
+      "note": "Sync + prompt cache avoids multi-hour batch latency on multi-turn tool loops; gpt-6.2-sol supports 1.05M ctx (watch >272K tier surcharge if applicable)",
       "target_share": "~50% standard feature tasks"
     },
     "critical": {
@@ -49,11 +49,11 @@
       "fallback": "google/gemini-4-neon",
       "family": "anthropic",
       "prompt_cache": true,
-      "prefer_batch_50pct": true,
-      "est_input_per_1m_usd": 2.0,
-      "est_cached_input_per_1m_usd": 0.1,
-      "est_output_per_1m_usd": 10.0,
-      "note": "Replaces Warden & Coordinator/Planner: owns 1-mission planning, card slicing, B0 oracle rehearsal review, agent feedback resolution, and final acceptance. est_* reflects claude-opus-5.5:batch (-50% of $4/$20 sync)"
+      "prefer_batch_50pct": false,
+      "est_input_per_1m_usd": 4.0,
+      "est_cached_input_per_1m_usd": 0.2,
+      "est_output_per_1m_usd": 20.0,
+      "note": "Replaces Warden & Coordinator/Planner: owns 1-mission planning, card slicing, B0 oracle rehearsal review, agent feedback resolution, and final acceptance. Sync + Prompt Cache avoids multi-hour sequential batch stalls (D-3)"
     },
     "audit_cross_family": {
       "when_executor_family_in_anthropic": {
@@ -172,8 +172,8 @@
     "hard_stop_status_after_attempt_3": "HARD_BLOCKED"
   },
   "batch_policy": {
-    "use_batch_for": ["reviewer", "auditor_text", "arbiter"],
-    "use_sync_for": ["executor_multi_turn", "auditor_vision_base64", "urgent_blocking_clarification"],
+    "use_batch_for": ["auditor_text", "arbiter"],
+    "use_sync_for": ["reviewer", "executor_multi_turn", "auditor_vision_base64", "urgent_blocking_clarification"],
     "never_batch_models": ["deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3", "openai/gpt-oss-20b"]
   },
   "risk_path_triggers": [

@@ -58,7 +58,7 @@
   ],
   "cards": [
     {
-      "id": "B0",
+      "id": "K0",
       "kind": "executor",
       "role": "bootstrap_workspace_engineer",
       "tier": "cheap",
@@ -75,14 +75,14 @@
         "apps/worker/**"
       ],
       "oracle": [
-        "pnpm install --frozen-lockfile || pnpm install",
+        "pnpm install --prefer-offline",
         "docker compose config",
         "pnpm --filter @fmc/contracts build",
         "pnpm --filter @fmc/worker test",
         "pnpm typecheck"
       ],
       "negative_case": "Invalid compose.yaml or missing worker healthcheck fails docker compose config / pnpm typecheck",
-      "prompt": "Bootstrap pnpm TypeScript monorepo root (package.json with test/typecheck/build scripts, pnpm-workspace.yaml, tsconfig.base.json), compose.yaml (PostgreSQL 16 + Redis with healthchecks), .env.example, packages/contracts (shared Zod/TS types and error codes including 409 idempotency_key_conflict), and apps/worker healthcheck + test stub.",
+      "prompt": "Bootstrap pnpm TypeScript monorepo root (package.json with test/typecheck/build scripts, pnpm-workspace.yaml, tsconfig.base.json), compose.yaml (name: fmc-local, PostgreSQL 16 + Redis with healthchecks only so 8-16 GB local PC shares one db+redis stack across worktrees), .env.example, packages/contracts (shared Zod/TS types and error codes including 409 idempotency_key_conflict), and apps/worker healthcheck + test stub.",
       "status": "Queued"
     },
     {
@@ -91,7 +91,7 @@
       "role": "integration_migration_auditor",
       "gate": "G1",
       "covers": ["c1", "c5"],
-      "depends_on": ["B0"],
+      "depends_on": ["K0"],
       "allowed_paths": ["docs/evidence/**"],
       "oracle": [
         "docker compose config",
@@ -136,7 +136,7 @@
         "pnpm --filter @fmc/db test"
       ],
       "negative_case": "Negative balance (<0), self-referral (referred_by=id), UPDATE/DELETE on ledger_entries/ledger_postings, unbalanced SUM(delta)!=0 posting, direct UPDATE cached_balance outside posting trigger, or idempotency_key reuse with different request_hash (409) must fail with full rollback",
-      "prompt": "Implement PostgreSQL migrations & repository in packages/db backed by @fmc/domain: regions(id, slug, name, parent_id, tier, center_x, center_y, created_at) with downtown-01 seed, users(withdrawal_frozen, risk_score, referred_by CHECK <> id, high_water_mark_deposits), auth_identities, ledger_accounts (all 11 account types incl. marketing_pool, CHECK cached_balance >= 0), ledger_entries (idempotency_key UNIQUE, request_hash), ledger_postings, tax_obligations, fiscal_policies (CHECK bounds), referral_accruals, referral_bonus_queue, append-only triggers, DEFERRABLE SUM(delta)=0 trigger, DB AFTER INSERT trigger updating cached_balance (with direct-UPDATE guard), reconcile_ledger(), plus concurrency & negative tests.",
+      "prompt": "Implement PostgreSQL migrations & repository in packages/db backed by @fmc/domain: regions(id, slug, name, parent_id, tier, center_x, center_y, created_at) with downtown-01 seed, users(withdrawal_frozen, risk_score, referred_by CHECK <> id, high_water_mark_deposits, device_fingerprint_hash), auth_identities, ledger_accounts (all 12 account types incl. marketing_pool and venture_seed, CHECK cached_balance >= 0), ledger_entries (idempotency_key UNIQUE, request_hash), ledger_postings, tax_obligations, fiscal_policies (CHECK bounds incl. surplus_dividend 1500..3000), referral_accruals, referral_bonus_queue, append-only triggers, DEFERRABLE SUM(delta)=0 trigger, DB AFTER INSERT trigger updating cached_balance (with direct-UPDATE guard), reconcile_ledger() (incl. reserve ceiling invariant), plus concurrency & negative tests.",
       "status": "Queued"
     },
     {

@@ -5,12 +5,109 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+
+_ALLOWED_ORACLE_BINS = {
+    "pnpm",
+    "npm",
+    "npx",
+    "node",
+    "tsc",
+    "tsx",
+    "vitest",
+    "jest",
+    "eslint",
+    "python",
+    "python3",
+    "pytest",
+    "blender",
+    "playwright",
+}
+_ALLOWED_DOCKER_SUBCMDS = {"compose", "ps", "info", "version"}
+_ALLOWED_GIT_SUBCMDS = {"status", "diff", "rev-parse", "ls-files", "log"}
+_FORBIDDEN_SHELL_TOKENS = {"&&", "||", ";", "|", ">", ">>", "<", "<<", "&"}
+_SECRET_ENV_PREFIXES = (
+    "OPENROUTER_",
+    "GROQ_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GOOGLE_API",
+    "GEMINI_",
+    "SUPABASE_",
+    "GITHUB_",
+    "GH_TOKEN",
+    "TON_",
+    "TELEGRAM_",
+)
+
+
+def validate_safe_command(cmd: str) -> tuple[list[str], dict[str, str]]:
+    """
+    Validate an LLM-generated or manifest command against a strict allowlist (D-1).
+    Disallows shell metacharacters, command chaining, subshells, secret reads, and non-allowlisted tools.
+    Returns (argv, env_overrides).
+    """
+    raw = str(cmd or "").strip()
+    if not raw:
+        raise ValueError("Empty command is forbidden")
+    if any(bad in raw for bad in ("\n", "\r", "`", "$(", "${")):
+        raise ValueError(f"Unsafe shell expansion/newline in command: {raw!r}")
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError as exc:
+        raise ValueError(f"Malformed command quoting {raw!r}: {exc}") from exc
+    if not tokens:
+        raise ValueError("Empty parsed command")
+
+    env_overrides: dict[str, str] = {}
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        k, v = tokens[idx].split("=", 1)
+        if not k.isidentifier():
+            break
+        if k.startswith(_SECRET_ENV_PREFIXES):
+            raise ValueError(f"Cannot override secret env var {k!r}")
+        env_overrides[k] = v
+        idx += 1
+
+    argv = tokens[idx:]
+    if not argv:
+        raise ValueError(f"Command has env assignments without executable: {raw!r}")
+
+    for tok in argv:
+        if tok in _FORBIDDEN_SHELL_TOKENS or any(ch in tok for ch in (";", "|", "`")):
+            raise ValueError(f"Shell operator {tok!r} forbidden in command: {raw!r}; split into separate list entries")
+        if tok.startswith(">") or tok.startswith("<"):
+            raise ValueError(f"Redirection {tok!r} forbidden in command: {raw!r}")
+        norm_tok = tok.replace("\\", "/")
+        if norm_tok in {".env", ".env.local"} or norm_tok.endswith(("/.env", "/.env.local")):
+            raise ValueError(f"Access to secret env file {tok!r} is forbidden")
+
+    prog = Path(argv[0]).name.lower()
+    if prog.endswith(".exe") or prog.endswith(".cmd"):
+        prog = prog[:-4]
+    if prog == "docker":
+        if len(argv) < 2 or argv[1] not in _ALLOWED_DOCKER_SUBCMDS:
+            raise ValueError(f"Only docker {sorted(_ALLOWED_DOCKER_SUBCMDS)} allowed, got: {raw!r}")
+    elif prog == "git":
+        if len(argv) < 2 or argv[1] not in _ALLOWED_GIT_SUBCMDS:
+            raise ValueError(f"Only git {sorted(_ALLOWED_GIT_SUBCMDS)} allowed, got: {raw!r}")
+    elif prog in {"python", "python3"}:
+        if any(tok in {"-c", "--command"} or tok.startswith("-c") for tok in argv[1:]):
+            raise ValueError(f"Inline python -c execution is forbidden in oracle commands: {raw!r}")
+    elif prog == "node":
+        if any(tok in {"-e", "--eval", "-p", "--print"} for tok in argv[1:]):
+            raise ValueError(f"Inline node -e/-p execution is forbidden in oracle commands: {raw!r}")
+    elif prog not in _ALLOWED_ORACLE_BINS:
+        raise ValueError(f"Command executable {prog!r} is not in allowlist: {raw!r}")
+
+    return argv, env_overrides
 
 
 def normalize_rel_path(raw: str) -> str:
@@ -66,6 +163,7 @@ def run_cmd(
     cmd: str | Sequence[str],
     cwd: Path,
     timeout_sec: int = 300,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     norm_cmd = _normalize_python_cmd(cmd)
     shell = isinstance(norm_cmd, str)
@@ -73,6 +171,7 @@ def run_cmd(
         norm_cmd,
         cwd=str(cwd),
         shell=shell,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -81,6 +180,31 @@ def run_cmd(
     )
     out = "\n".join(part for part in (res.stdout.strip(), res.stderr.strip()) if part)
     return res.returncode, out
+
+
+def run_oracle_cmd(
+    cmd: str,
+    cwd: Path,
+    timeout_sec: int = 300,
+) -> tuple[int, str]:
+    """Execute an allowlisted oracle/rehearsal command WITHOUT shell=True and WITHOUT host secrets (D-1)."""
+    argv, env_overrides = validate_safe_command(cmd)
+    prog = argv[0]
+    if prog in {"python", "python3"}:
+        argv = [sys.executable, *argv[1:]]
+    else:
+        resolved = shutil.which(prog)
+        if resolved:
+            argv = [resolved, *argv[1:]]
+
+    child_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(_SECRET_ENV_PREFIXES)
+    }
+    child_env.setdefault("COMPOSE_PROJECT_NAME", "fmc-local")
+    child_env.update(env_overrides)
+    return run_cmd(argv, cwd, timeout_sec=timeout_sec, env=child_env)
 
 
 @dataclass
@@ -150,14 +274,15 @@ class WorktreeManager:
         has_ws = (target_dir / "pnpm-workspace.yaml").exists() and (target_dir / "package.json").exists()
         if not (has_lock or has_ws):
             return
-        if not shutil.which("pnpm"):
+        pnpm_bin = shutil.which("pnpm")
+        if not pnpm_bin:
             return
-        cmd = (
-            "pnpm install --frozen-lockfile --prefer-offline"
+        argv = (
+            [pnpm_bin, "install", "--frozen-lockfile", "--prefer-offline"]
             if has_lock
-            else "pnpm install --prefer-offline"
+            else [pnpm_bin, "install", "--prefer-offline"]
         )
-        rc, out = run_cmd(cmd, target_dir, timeout_sec=300)
+        rc, out = run_cmd(argv, target_dir, timeout_sec=300)
         if rc != 0:
             raise RuntimeError(f"pnpm dependency hydration failed in {target_dir}: {out[-800:]}")
 
@@ -256,6 +381,26 @@ class WorktreeManager:
         if not diff.strip():
             _, diff = run_cmd(["git", "diff", wt.base_sha, "HEAD"], wt.path)
         return st, diff
+
+    def verify_worktree_scope(
+        self, wt: WorktreeHandle, allowed_paths: Sequence[str]
+    ) -> list[str]:
+        """Verify ALL staged/committed changes (including files generated by oracles) stay inside allowed_paths (D-6)."""
+        self._stage_clean(wt.path)
+        _, names_out = run_cmd(["git", "diff", "--name-only", wt.base_sha, "--cached"], wt.path)
+        violations: list[str] = []
+        for raw in names_out.splitlines():
+            rel = raw.strip()
+            if not rel:
+                continue
+            norm = normalize_rel_path(rel)
+            if not path_matches_allowed(norm, allowed_paths):
+                violations.append(norm)
+        if violations:
+            raise PermissionError(
+                f"Scope violation (post-oracle): {violations} outside allowed_paths {list(allowed_paths)}"
+            )
+        return [n.strip() for n in names_out.splitlines() if n.strip()]
 
     def commit_and_merge(self, wt: WorktreeHandle, message: str) -> str:
         rc, out = self._stage_clean(wt.path)
