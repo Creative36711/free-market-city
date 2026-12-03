@@ -46,8 +46,10 @@ localhostForwarding=true
 - Не запускайте `docker compose down -v` в обычных задачах: удаление и
   пересоздание томов Postgres/Redis и `node_modules` на SATA HDD отнимает минуты.
   Чистая переустановка `G2` делается только в конце миссии.
-- При параллельной работе 2–3 агентов используйте `git worktree` (например,
-  `..\fmc-wt-k1`), шаря локальный store `pnpm` (`pnpm config set store-dir C:\dev\.pnpm-store`).
+- При параллельной работе **`1–2` API-агентов** используйте `git worktree`
+  (например, `..\fmc-wt-k1`), шаря **один** локальный Docker Compose стек и
+  локальный store `pnpm` (`pnpm config set store-dir C:\dev\.pnpm-store`). Не
+  поднимайте отдельные БД/Redis на каждый worktree, чтобы не загнать WSL2 в своп.
 
 ---
 

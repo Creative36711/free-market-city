@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "calibrated_at": "2026-12-02",
-  "note": "Adaptive model matrix (FMC-D-003, FMC-D-007). Update slugs here without changing process docs.",
+  "note": "Adaptive model matrix (FMC-D-003, FMC-D-007). Update slugs and USD/1M estimates here without changing process docs. Verify live OpenRouter availability before enabling automated API runner (P3).",
   "dev_tiers": {
     "cheap": {
       "primary": "deepseek/deepseek-v4.1-flash-1017",
@@ -9,6 +9,9 @@
       "family": "deepseek",
       "prompt_cache": true,
       "max_context_tokens": 128000,
+      "est_input_per_1m_usd": 0.14,
+      "est_cached_input_per_1m_usd": 0.02,
+      "est_output_per_1m_usd": 0.42,
       "target_share": "~33% routine/scaffolding/unit tasks"
     },
     "standard": {
@@ -18,6 +21,9 @@
       "family": "openai",
       "prompt_cache": true,
       "max_context_tokens": 260000,
+      "est_input_per_1m_usd": 1.25,
+      "est_cached_input_per_1m_usd": 0.125,
+      "est_output_per_1m_usd": 5.0,
       "note": "Keep <=272K to avoid long-context pricing cliff"
     },
     "critical": {
@@ -26,37 +32,49 @@
       "family": "anthropic",
       "prompt_cache": true,
       "max_context_tokens": 200000,
+      "est_input_per_1m_usd": 5.0,
+      "est_cached_input_per_1m_usd": 0.5,
+      "est_output_per_1m_usd": 25.0,
       "target_share": "<=15% tasks (ledger, auth, migrations, crypto)"
     },
     "planner": {
       "primary": "openai/gpt-6.1-terra",
       "fallback": "openai/gpt-6.2-sol",
       "family": "openai",
-      "prompt_cache": true
+      "prompt_cache": true,
+      "est_input_per_1m_usd": 0.5,
+      "est_output_per_1m_usd": 2.0
     },
     "audit_cross_family": {
       "when_executor_family_in_openai_or_deepseek": {
         "primary": "anthropic/claude-sonnet-5.5",
         "fallback": "google/gemini-4-neon",
         "family": "anthropic",
-        "prefer_batch_50pct": true
+        "prefer_batch_50pct": true,
+        "est_input_per_1m_usd": 3.0,
+        "est_output_per_1m_usd": 15.0
       },
       "when_executor_family_in_anthropic": {
         "primary": "google/gemini-4-neon",
         "fallback": "openai/gpt-6.2-sol",
         "family": "google",
-        "prefer_batch_50pct": true
+        "prefer_batch_50pct": true,
+        "est_input_per_1m_usd": 1.25,
+        "est_output_per_1m_usd": 5.0
       }
     },
     "acceptance": {
       "primary": "anthropic/claude-opus-5.5",
       "fallback": "openai/gpt-6.2-sol-high",
       "family": "anthropic",
-      "prefer_batch_50pct": true
+      "prefer_batch_50pct": true,
+      "est_input_per_1m_usd": 5.0,
+      "est_output_per_1m_usd": 25.0
     },
     "art_gen": {
       "primary": "google/gemini-nano-banana-2.1",
       "prefer_batch_50pct": true,
+      "est_per_1k_image_batch_usd": 0.0168,
       "note": "Use only after local Blender 5.3 CUDA pass on GTX 1050 Ti"
     }
   },

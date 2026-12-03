@@ -8,10 +8,10 @@
 
 ## Одно предложение
 
-Кроссплатформенный многопользовательский экономический симулятор жизни в США
-2026 года: рынок принадлежит игрокам, игровая валюта Bucks жёстко привязана к
-USDT (`100 Bucks = 1 USDT`), а первичные организации и макроэкономику запускают
-автономные ИИ-агенты.
+Кроссплатформенный многопользовательский экономический симулятор жизни в
+современных США: рынок принадлежит игрокам, игровая валюта Bucks жёстко
+привязана к USDT (`100 Bucks = 1 USDT`), а первичные организации и макроэкономику
+запускают автономные ИИ-агенты.
 
 ## Продуктовые решения-наброски
 
@@ -127,12 +127,18 @@ USDT (`100 Bucks = 1 USDT`), а первичные организации и м�
 ## Статус вопросов Фазы 0
 
 Фаза 0 **ещё продолжается** (владелец определяет момент перехода к Миссии 1).
-На текущий момент зафиксированы решения `FMC-D-001`…`FMC-D-015`:
+На текущий момент зафиксированы решения `FMC-D-001`…`FMC-D-016`:
 
-- экономика, `Vault/Pocket`, смены, КПЗ, жильё (`Downtown Apartments`),
-  транспорт и игровые часы `24:1` — `docs/product/GAME-RULES-BASELINE.md`;
+- экономика, `Vault/Pocket`, смены (`15`/`60` мин, `20 Bucks` ИИ-база), КПЗ,
+  жильё (`Downtown Apartments`), транспорт и игровые часы `24:1` —
+  `docs/product/GAME-RULES-BASELINE.md`;
 - античит, трёхслойная модерация и `Fair Play` — `docs/product/FAIR-PLAY-AND-MODERATION.md`;
 - план плейтестов (Волны 0–2), `:free` OpenRouter и Soft Launch — `docs/product/PLAYTEST-AND-LAUNCH.md`;
-- стек и единая связка `Web + TMA` — `docs/architecture/TECH-STACK.md`, `docs/architecture/AUTH-AND-TMA.md`;
-- 2.5D-стандарт рендера и 9 готовых арт-референсов — `docs/art/STYLE-BRIEF-25D.md`, `docs/art/references/`;
-- подготовка ПК и bootstrap оркестратора / хромакея — `docs/process/LOCAL-PC-SETUP.md`, `tools/`.
+- стек, схема счетов `Ledger` и единая связка `Web + TMA` (Bearer/refresh) —
+  `docs/architecture/TECH-STACK.md`, `docs/architecture/LEDGER-BLUEPRINT.md`,
+  `docs/architecture/AUTH-AND-TMA.md`;
+- 2.5D-стандарт рендера, сетка `32×32` и 9 арт-референсов —
+  `docs/art/STYLE-BRIEF-25D.md`, `docs/art/MAP-GRID-AND-PASSABILITY.md`,
+  `docs/art/references/`;
+- подготовка ПК, профили оркестратора, шаблон Blender и Draft-контракт `M1` —
+  `docs/process/LOCAL-PC-SETUP.md`, `docs/missions/M1-docker-and-ledger.md`, `tools/`.

@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "max_concurrent_api_executors_local_pc": 2,
+  "shared_docker_stack_required": true,
+  "roles": {
+    "ledger_economy_engineer": {
+      "title": "Ledger & Economy Engineer",
+      "kind": "executor",
+      "default_tier": "critical",
+      "allowed_write_globs": ["packages/domain/**", "packages/db/**", "packages/contracts/**"],
+      "min_commands": ["pnpm --filter @fmc/domain test", "pnpm --filter @fmc/db test"]
+    },
+    "backend_auth_engineer": {
+      "title": "Backend & Auth Engineer",
+      "kind": "executor",
+      "default_tier": "standard",
+      "allowed_write_globs": ["apps/api/**", "packages/contracts/**"],
+      "min_commands": ["pnpm --filter @fmc/api typecheck", "pnpm --filter @fmc/api test"]
+    },
+    "pixijs_world_ui_engineer": {
+      "title": "PixiJS World & UI Engineer",
+      "kind": "executor",
+      "default_tier": "standard",
+      "allowed_write_globs": ["apps/web/**"],
+      "min_commands": ["pnpm --filter @fmc/web typecheck", "pnpm --filter @fmc/web build"]
+    },
+    "ai_agents_simulation_engineer": {
+      "title": "AI Agents & Simulation Engineer",
+      "kind": "executor",
+      "default_tier": "standard",
+      "allowed_write_globs": ["apps/worker/**", "packages/contracts/**"],
+      "min_commands": ["pnpm --filter @fmc/worker typecheck", "pnpm --filter @fmc/worker test"]
+    },
+    "technical_artist": {
+      "title": "Technical Artist",
+      "kind": "executor",
+      "default_tier": "cheap",
+      "allowed_write_globs": ["tools/art/**", "apps/web/public/assets/**", "docs/art/**"],
+      "min_commands": ["python3 -m py_compile tools/art/cutout-chromakey.py"]
+    },
+    "localization_cultural_qa": {
+      "title": "Localization & Cultural QA",
+      "kind": "executor",
+      "default_tier": "cheap",
+      "allowed_write_globs": ["packages/i18n/**"],
+      "min_commands": ["pnpm --filter @fmc/i18n check"]
+    },
+    "economy_security_auditor": {
+      "title": "Economy & Security Auditor",
+      "kind": "audit",
+      "cross_family_required": true,
+      "allowed_write_globs": ["docs/evidence/**"]
+    },
+    "integration_migration_auditor": {
+      "title": "Integration & Migration Auditor",
+      "kind": "audit",
+      "cross_family_required": true,
+      "allowed_write_globs": ["docs/evidence/**"]
+    },
+    "ux_visual_auditor": {
+      "title": "UX & Visual Auditor",
+      "kind": "audit",
+      "cross_family_required": true,
+      "allowed_write_globs": ["docs/evidence/**"]
+    }
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "id": "M1",
+  "title": "Docker-стек и Ledger-ядро",
+  "status": "Draft",
+  "criterion_version": 1,
+  "criteria": {
+    "c1": "Docker Compose (PostgreSQL 16 + Redis) + idempotent DB migrations",
+    "c2": "Pure integer 5% (2%/3%/referral) math & conservation invariant in packages/domain",
+    "c3": "ACID double-entry ledger (Vault, Pocket, business_cashbox, escrow_*, tax_obligations) + concurrency/idempotency tests",
+    "c4": "apps/api Bearer dev-auth + apps/web shell showing Vault/Pocket",
+    "c5": "B0 oracle rehearsal, worker stub healthcheck, and orchestrator/typecheck pass"
+  },
+  "cards": [
+    {
+      "id": "B0",
+      "kind": "executor",
+      "role": "backend_auth_engineer",
+      "tier": "cheap",
+      "gate": "G1",
+      "covers": ["c1", "c5"],
+      "depends_on": [],
+      "allowed_paths": [
+        "package.json",
+        "pnpm-workspace.yaml",
+        "tsconfig.base.json",
+        "compose.yaml",
+        ".env.example",
+        "packages/contracts/**",
+        "apps/worker/**"
+      ],
+      "status": "Queued"
+    },
+    {
+      "id": "K1",
+      "kind": "executor",
+      "role": "ledger_economy_engineer",
+      "tier": "critical",
+      "risk": "economy",
+      "gate": "G2",
+      "covers": ["c1", "c2", "c3"],
+      "depends_on": ["B0"],
+      "allowed_paths": ["packages/domain/**", "packages/db/**"],
+      "status": "Queued"
+    },
+    {
+      "id": "K2",
+      "kind": "executor",
+      "role": "backend_auth_engineer",
+      "tier": "critical",
+      "risk": "security",
+      "gate": "G2",
+      "covers": ["c4"],
+      "depends_on": ["K1"],
+      "allowed_paths": ["apps/api/**"],
+      "status": "Queued"
+    },
+    {
+      "id": "K3",
+      "kind": "executor",
+      "role": "pixijs_world_ui_engineer",
+      "tier": "standard",
+      "gate": "G1",
+      "covers": ["c4"],
+      "depends_on": ["B0"],
+      "allowed_paths": ["apps/web/**"],
+      "status": "Queued"
+    },
+    {
+      "id": "A1",
+      "kind": "audit",
+      "role": "economy_security_auditor",
+      "gate": "G2",
+      "covers": ["all"],
+      "depends_on": ["K1", "K2", "K3"],
+      "allowed_paths": ["docs/evidence/**"],
+      "status": "Queued"
+    }
+  ]
+}

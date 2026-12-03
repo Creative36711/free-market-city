@@ -1,8 +1,11 @@
 # FreeMarket City · 2.5D Art References (Phase 0)
 
 Эти референсы определяют эталонный стиль **«чистая стилизованная 3D-диорама
-США 2026»** (`docs/art/STYLE-BRIEF-25D.md`) для `Technical Artist` (Blender
-5.3 / `nano-banana-2.1`) и `PixiJS World & UI Engineer`.
+современного американского даунтауна»** (`docs/art/STYLE-BRIEF-25D.md`) для
+`Technical Artist` (Blender 5.3 / `nano-banana-2.1`) и `PixiJS World & UI Engineer`.
+Правила устранения расхождений (`01` vs `03`/`07`, запрет встроенной плитки под
+зданиями и нейтральная вывеска `Underground`) зафиксированы в
+`docs/art/MAP-GRID-AND-PASSABILITY.md`.
 
 Зеркало в Google Drive (`free-market-city/art-references`): папка ID
 `1bE9_UJVuID9T7SPi_U4B9sUWr9vOyUcb`.

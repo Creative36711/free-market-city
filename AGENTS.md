@@ -10,12 +10,14 @@
 2. `docs/product/GAME-RULES-BASELINE.md` и `docs/product/FAIR-PLAY-AND-MODERATION.md` —
    правила экономики, счетов, смен, КПЗ, жилья и защиты от читов;
 3. `docs/product/PHASES.md` — дорожная карта фаз проекта (уточняется до старта M1);
-4. `docs/architecture/TECH-STACK.md` и `docs/art/STYLE-BRIEF-25D.md` — стек,
-   архитектурные границы и 2.5D-стандарт с референсами;
+4. `docs/architecture/TECH-STACK.md`, `docs/architecture/LEDGER-BLUEPRINT.md`,
+   `docs/art/STYLE-BRIEF-25D.md` и `docs/art/MAP-GRID-AND-PASSABILITY.md` —
+   стек, схема счетов, 2.5D-стандарт и сетка `32×32`;
 5. `docs/process/LOCAL-WORKFLOW.md` — обязательный local-first процесс;
 6. `docs/process/DECISIONS.md` — журнал архитектурных и процессных решений;
-7. активную миссию в `docs/missions/` и свой профиль специализации (если запущен
-   как API-агент), а для проверки — `docs/process/REVIEW-CHECKLIST.md`.
+7. активную миссию в `docs/missions/` (сейчас только `Draft` для `M1`) и свой
+   профиль из `tools/orchestrator/roles.json`, а для проверки —
+   `docs/process/REVIEW-CHECKLIST.md`.
 
 ## Непереносимые правила
 
