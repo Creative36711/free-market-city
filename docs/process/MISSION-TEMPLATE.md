@@ -46,20 +46,30 @@ minimum commands:
 external approval (if needed):
 ```
 
+## Репетиция оракула (обязательный preflight до выдачи `K1…Kn`)
+
+| Criterion / Check | Owner Card | Executable Command / Check | Fixture / Precondition | Negative Input | Verdict (`ready-now \| future-card-ready \| blocked`) |
+|---|---|---|---|---|---|
+| c1 | | | | | |
+
+Выдача карточек `K1…Kn` запрещена, если хотя бы один пункт имеет статус `blocked`.
+
 ## Карточки
 
 | ID | Covers | Depends on | Scope | Acceptance | Owner |
 |---|---|---|---|---|---|
-| K1 | c1 | — | | | |
-| A1 | all | K1 | read-only/evidence | независимое воспроизведение | reviewer |
+| B0 | preflight | — | read-only / rehearsal | Репетиция оракула | `Reviewer` / runner |
+| K1 | c1 | B0 | | | |
+| A1 | all | K1 | read-only/evidence | независимое воспроизведение | `Auditor` (cross-family) |
 
-Проверка покрытия до старта: каждый критерий имеет карточку; каждая карточка
-ссылается только на существующие критерии.
+Проверка покрытия до старта: каждый критерий имеет карточку реализации и аудита;
+каждая карточка ссылается только на существующие критерии.
 
 ## Финальный оракул
 
 Проверка интегрированного merge SHA в чистом checkout. Команды, rc, fixtures,
-визуальные/внешние prerequisites, миграции и evidence.
+визуальные/внешние prerequisites, миграции и evidence. После приёмки `Reviewer`
+цикл жёстко останавливается и ждёт подтверждения Владельца.
 
 ## Rollback
 
@@ -71,6 +81,7 @@ external approval (if needed):
 
 ```text
 Mission / version:
+Attempt (1..3):
 Covers:
 Depends on:
 Intent:
@@ -86,11 +97,13 @@ Rollback:
 
 ```text
 Base SHA / HEAD SHA:
+Attempt (1..3):
 Declared and actual gate:
 Commands + rc + relevant output:
 Changed files:
 Artifacts + sha256:
 Not run + reason:
+Feedback to Reviewer (question / proposal / dispute, optional):
 Residual risk:
 PR:
 ```
