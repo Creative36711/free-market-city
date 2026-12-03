@@ -74,10 +74,10 @@ external approval (if needed): не требуется (всё локально,
 ## Карточки
 
 См. машиночитаемый манифест `docs/missions/M1-docker-and-ledger.json` (запуск на данном этапе: ручной/полуавтоматический через `git worktree` + API после сухой репетиции на тестовом репо с `:free`):
-- `B0` (`bootstrap_workspace_engineer`) — репетиция оракула и базовый каркас монорепозитория (`compose.yaml`, `pnpm`, `packages/contracts`, `apps/worker`);
-- `A0` (`integration_migration_auditor`, `google`) — независимая проверка оракула `B0`; **`K1a` и `K3` зависят от `A0`** (не стартуют до прохождения `A0`);
+- `K0` (`bootstrap_workspace_engineer`) — базовый каркас монорепозитория (`compose.yaml` с именем `fmc-local` только для общих `postgres`+`redis`, `pnpm`, `packages/contracts`, `apps/worker`);
+- `A0` (`integration_migration_auditor`, `google`) — независимая проверка оракула `K0`; **`K1a` и `K3` зависят от `A0`** (не стартуют до прохождения `A0`);
 - `K1a` (`ledger_economy_engineer`) — `packages/domain` (целочисленные комиссии `ceil` min-1, коридор ИИ-Мэра, `reserve_floor`, Вариант Б рефералка `2% + 15%` с `micro-Bucks`, инвариантные unit-тесты);
-- `K1b` (`ledger_economy_engineer`) — `packages/db` (`regions`, `users`, `11` типов счетов, триггеры БД, `fiscal_policies`, `referral_accruals`, `referral_bonus_queue`, `tax_obligations`, конкурентные тесты);
+- `K1b` (`ledger_economy_engineer`) — `packages/db` (`regions`, `users`, `12` типов счетов включая `venture_seed`, триггеры БД, `fiscal_policies`, `referral_accruals`, `referral_bonus_queue`, `tax_obligations`, инвариант резервного потолка в `reconcile_ledger()`, конкурентные тесты);
 - `K2` (`backend_auth_engineer`) — `apps/api` (`Bearer/refresh` + `dev-auth` + endpoint балансов);
 - `K3` (`pixijs_world_ui_engineer`) — `apps/web` минимальная оболочка входа и отображения `Vault`/`Pocket`;
 - `A1` (`economy_security_auditor`, `google`) — кросс-семейный аудит экономики/безопасности `K1a`, `K1b` и `K2`;

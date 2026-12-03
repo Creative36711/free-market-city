@@ -16,6 +16,7 @@ if str(ORCH_DIR) not in sys.path:
 from engine import OrchestratorEngine  # noqa: E402
 from openrouter import OpenRouterClient, load_env  # noqa: E402
 from orchestrator import load_json, validate_models_config, validate_roles_config  # noqa: E402
+from worktree import run_cmd  # noqa: E402
 
 
 def main() -> int:
@@ -65,6 +66,16 @@ def main() -> int:
     ap.add_argument("--budget-usd", type=float, default=None, help="Override run/phase budget cap in USD")
     ap.add_argument("--daily-cap-usd", type=float, default=None, help="Override UTC daily cap in USD (or DEV_DAILY_CAP_USD)")
     ap.add_argument("--list-free", action="store_true", help="Print currently available OpenRouter :free models")
+    ap.add_argument(
+        "--verify-models",
+        action="store_true",
+        help="Verify all models.json slugs and est_* prices against live OpenRouter /api/v1/models (D-2)",
+    )
+    ap.add_argument(
+        "--open-pr",
+        action="store_true",
+        help="Push mission branch and open GitHub PR via `gh` after MISSION_ACCEPTED_WAIT_OWNER (D-13)",
+    )
     args = ap.parse_args()
 
     repo_root = args.repo_root.resolve()
@@ -91,6 +102,20 @@ def main() -> int:
         print(f"Found {len(free_ids)} :free models:")
         for mid in free_ids:
             print(f"  - {mid}")
+        return 0
+
+    if args.verify_models:
+        issues, rows = client.verify_models_against_live()
+        for r in rows:
+            est_str = f"cfg=${r['est_in']}/${r['est_out']}" if r["est_in"] is not None else "cfg=fallback"
+            print(
+                f"  {r['slug']:42s} live=${r['live_in']:.4f}/${r['live_out']:.4f}  {est_str}  ctx={r['ctx']}"
+            )
+        if issues:
+            for iss in issues:
+                print(f"ERROR: {iss}", file=sys.stderr)
+            return 1
+        print(f"verify-models: PASS ({len(rows)} model entries within tolerance)")
         return 0
 
     if not args.mission and not args.plan_next and not args.resume:
@@ -122,6 +147,32 @@ def main() -> int:
     print(f"SUMMARY: {outcome.summary}")
     if outcome.report_path:
         print(f"REPORT: {outcome.report_path}")
+    if args.open_pr and outcome.exit_code == 0:
+        rc_br, br_out = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo_root)
+        branch = br_out.strip()
+        if rc_br == 0 and branch not in {"main", "master", "HEAD"}:
+            rc_p, out_p = run_cmd(["git", "push", "-u", "origin", branch], repo_root, timeout_sec=120)
+            if rc_p == 0:
+                rc_pr, out_pr = run_cmd(
+                    [
+                        "gh",
+                        "pr",
+                        "create",
+                        "--base",
+                        "main",
+                        "--head",
+                        branch,
+                        "--title",
+                        f"feat({outcome.mission_id}): mission {outcome.mission_id} ready for Owner review",
+                        "--body",
+                        outcome.summary,
+                    ],
+                    repo_root,
+                    timeout_sec=120,
+                )
+                print(f"PR_CREATE rc={rc_pr}: {out_pr}")
+            else:
+                print(f"WARN: git push failed: {out_p}", file=sys.stderr)
     return outcome.exit_code
 
 

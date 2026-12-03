@@ -41,7 +41,7 @@ from prompts import (  # noqa: E402
     read_context_files,
     read_existing_allowed_files,
 )
-from worktree import WorktreeManager, normalize_rel_path, run_cmd  # noqa: E402
+from worktree import WorktreeManager, normalize_rel_path, run_cmd, run_oracle_cmd  # noqa: E402
 
 STATUS_ACCEPTED_WAIT_OWNER = "MISSION_ACCEPTED_WAIT_OWNER"
 STATUS_BLOCKED_WAIT_OWNER = "BLOCKED_WAIT_OWNER"
@@ -272,16 +272,37 @@ class OrchestratorEngine:
         )
         rep = self.state_dir / f"{mid}-owner-report.md"
         cost_by_role: dict[str, float] = {}
+        by_model: dict[str, dict[str, Any]] = {}
+        cost_by_card: dict[str, float] = {}
         for call in self.client.ledger.calls:
             rk = str(call.get("role") or "unknown")
-            cost_by_role[rk] = round(cost_by_role.get(rk, 0.0) + float(call.get("cost_usd") or 0.0), 6)
+            mk = str(call.get("model") or "unknown")
+            ck = str(call.get("card_id") or "—")
+            c_usd = float(call.get("cost_usd") or 0.0)
+            pt = int(call.get("prompt_tokens") or 0)
+            ct = int(call.get("completion_tokens") or 0)
+            ca = int(call.get("cached_tokens") or 0)
+            cost_by_role[rk] = round(cost_by_role.get(rk, 0.0) + c_usd, 6)
+            cost_by_card[ck] = round(cost_by_card.get(ck, 0.0) + c_usd, 6)
+            m_rec = by_model.setdefault(mk, {"calls": 0, "pt": 0, "ct": 0, "ca": 0, "cost": 0.0})
+            m_rec["calls"] += 1
+            m_rec["pt"] += pt
+            m_rec["ct"] += ct
+            m_rec["ca"] += ca
+            m_rec["cost"] = round(m_rec["cost"] + c_usd, 6)
         role_lines = [f"  - `{rk}`: `${val:.4f}`" for rk, val in sorted(cost_by_role.items())]
+        model_lines = [
+            f"  - `{mk}`: calls={v['calls']}, in={v['pt']}, out={v['ct']}, cached={v['ca']}, cost=`${v['cost']:.4f}`"
+            for mk, v in sorted(by_model.items())
+        ]
         lines = [
             f"# {mid} · {mission.get('title', '')}",
             "",
             f"- **Outcome:** `{status}`",
             f"- **Run OpenRouter cost:** `${self.client.ledger.total_cost_usd:.4f}`",
             *(role_lines or ["  - `(no calls recorded)`"]),
+            "- **Model telemetry (D-9):**",
+            *(model_lines or ["  - `(no model calls recorded)`"]),
             f"- **Daily spend (UTC):** `${self.client.ledger.load_daily_spend():.4f}` / `${self.daily_cap_usd:.2f}`",
             f"- **Cached input tokens:** `{self.client.ledger.total_cached_tokens}`",
             f"- **Reworks:** `{state.get('rework_total', 0)}`",
@@ -293,7 +314,10 @@ class OrchestratorEngine:
             "## Card Outcomes",
         ]
         for cid, info in state.get("card_outcomes", {}).items():
-            lines.append(f"- **{cid}:** `{info.get('status')}` (attempts={info.get('attempts')})")
+            c_cost = cost_by_card.get(cid, 0.0)
+            lines.append(
+                f"- **{cid}:** `{info.get('status')}` (attempts={info.get('attempts')}, cost=`${c_cost:.4f}`)"
+            )
         rep.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return rep
 
@@ -319,7 +343,9 @@ class OrchestratorEngine:
                 models=models,
                 system_prompt=sys_p,
                 user_prompt=user_p,
-                prefer_batch=self._prefer_batch(),
+                prefer_batch=False,
+                max_tokens=32768,
+                timeout_sec=600,
             )
             payload = extract_json_payload(res.content)
             mission = payload.get("mission") or payload
@@ -363,7 +389,10 @@ class OrchestratorEngine:
                         )
                         continue
                     if mode == "ready-now":
-                        rc, out = run_cmd(cmd, self.repo_root, timeout_sec=120)
+                        try:
+                            rc, out = run_oracle_cmd(cmd, self.repo_root, timeout_sec=120)
+                        except ValueError as exc:
+                            rc, out = 1, f"Unsafe command blocked (D-1): {exc}"
                         st = "ready-now" if rc == 0 else "blocked"
                         rehearsal_results.append(
                             {"id": chk.get("id"), "status": st, "rc": rc, "output": out[-500:]}
@@ -409,7 +438,9 @@ class OrchestratorEngine:
                 models=rev_models,
                 system_prompt=sys_p,
                 user_prompt=user_p,
-                prefer_batch=self._prefer_batch(),
+                prefer_batch=False,
+                max_tokens=32768,
+                timeout_sec=600,
             )
             fix = extract_json_payload(res.content)
             if fix.get("resolution") == "physical_blocker":
@@ -473,7 +504,10 @@ class OrchestratorEngine:
         results: list[dict[str, Any]] = []
         all_ok = True
         for cmd in commands:
-            rc, out = run_cmd(cmd, cwd, timeout_sec=300)
+            try:
+                rc, out = run_oracle_cmd(cmd, cwd, timeout_sec=300)
+            except ValueError as exc:
+                rc, out = 1, f"Unsafe command blocked (D-1): {exc}"
             results.append({"command": cmd, "rc": rc, "output": out[-2500:]})
             if rc != 0:
                 all_ok = False
@@ -566,7 +600,7 @@ class OrchestratorEngine:
                 exec_models, exec_family, exec_effort, exec_max_ctx = self._pick_models_for_role(
                     "executor", tier=cur_tier, heavy=(attempt == 3 and bool(arbiter_directive))
                 )
-                exec_timeout = 420 if cur_tier == "critical" else (300 if cur_tier == "standard" else 180)
+                exec_timeout = 900 if cur_tier == "critical" else (420 if cur_tier == "standard" else 240)
                 exec_max_out = 24576 if cur_tier == "critical" else 16384
 
             wt = self.wt_mgr.create(
@@ -687,6 +721,7 @@ class OrchestratorEngine:
                             if not ok:
                                 prior_feedback = f"Oracle failed after UPHOLD_EXECUTOR: {oracle_results}"
                                 continue
+                            self.wt_mgr.verify_worktree_scope(wt, card["allowed_paths"])
                             sha = self.wt_mgr.commit_and_merge(wt, f"{cid}: upheld by 3rd-family arbiter")
                             self.wt_mgr.cleanup_card_branches(cid, max_attempts)
                             cstate["status"] = "Done"
@@ -735,6 +770,7 @@ class OrchestratorEngine:
                     oracle_passed, oracle_results = self._run_card_oracles(wt.path, card["oracle"])
                     _, diff_text = self.wt_mgr.diff_and_status(wt)
                     if oracle_passed:
+                        self.wt_mgr.verify_worktree_scope(wt, card["allowed_paths"])
                         last_oracle_results = oracle_results
                         break
                     prior_feedback = (
@@ -1148,7 +1184,9 @@ class OrchestratorEngine:
             models=rev_models,
             system_prompt=rev_sys,
             user_prompt=rev_usr,
-            prefer_batch=self._prefer_batch(),
+            prefer_batch=False,
+            max_tokens=16384,
+            timeout_sec=600,
         )
         rev_json = extract_json_payload(rev_res.content)
         verdict = str(rev_json.get("verdict", "ACCEPTED")).upper()
