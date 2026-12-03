@@ -19,7 +19,9 @@ Configures:
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import pathlib
 import sys
 
 
@@ -34,7 +36,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--margin-tiles", type=float, default=0.5, help="Padding in tiles around footprint (default 0.5)")
     parser.add_argument("--samples", type=int, default=64, help="Cycles samples (64 fast preview, 128 final)")
     parser.add_argument("--save-blend", type=str, default="", help="Optional output .blend path")
-    parser.add_argument("--render-preview", type=str, default="", help="Optional PNG render output path")
+    parser.add_argument("--render-preview", type=str, default="", help="Optional PNG render output path (also writes .pivot.json)")
+    parser.add_argument("--write-pivot", type=str, default="", help="Optional explicit .pivot.json output path")
     parser.add_argument("--self-test", action="store_true", help="Verify camera aim & framing math without Blender")
     return parser.parse_args(argv)
 
@@ -72,6 +75,12 @@ def compute_camera_params(
     target = (0.0, 0.0, height / 2.0)
     cam_pos = tuple(target[i] - distance * forward[i] for i in range(3))
 
+    # Ground-center pivot (0, 0, 0) in top-left image pixel coordinates for PixiJS anchor
+    px_per_unit = res_x / ortho_scale
+    ground_dv = -(height / 2.0) * math.sin(rx)
+    pivot_x = res_x / 2.0
+    pivot_y = (res_y / 2.0) - ground_dv * px_per_unit
+
     return {
         "cam_pos": cam_pos,
         "target": target,
@@ -82,7 +91,25 @@ def compute_camera_params(
         "res_x": res_x,
         "res_y": res_y,
         "rotation_rad": (rx, 0.0, rz),
+        "pivot": {
+            "pivot_x": round(pivot_x, 2),
+            "pivot_y": round(pivot_y, 2),
+            "anchor_x": round(pivot_x / res_x, 6),
+            "anchor_y": round(pivot_y / res_y, 6),
+            "res_x": res_x,
+            "res_y": res_y,
+            "tiles_x": tiles_x,
+            "tiles_y": tiles_y,
+            "height": height,
+            "tile_px_width": tile_px_width,
+        },
     }
+
+
+def write_pivot_json(out_path: pathlib.Path, params: dict[str, object]) -> pathlib.Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(params["pivot"], indent=2) + "\n", encoding="utf-8")
+    return out_path
 
 
 def run_self_test() -> int:
@@ -98,11 +125,19 @@ def run_self_test() -> int:
         ortho = float(p["ortho_scale"])  # type: ignore[arg-type]
         rx_px = int(p["res_x"])  # type: ignore[arg-type]
         ry_px = int(p["res_y"])  # type: ignore[arg-type]
+        piv = p["pivot"]  # type: ignore[assignment]
 
         # Target must project onto optical center (0, 0)
         rel_target = tuple(target[i] - cam[i] for i in range(3))  # type: ignore[index]
         assert abs(dot(rel_target, u)) < 1e-9  # type: ignore[arg-type]
         assert abs(dot(rel_target, v)) < 1e-9  # type: ignore[arg-type]
+
+        # Ground-center pivot must lie within image bounds and below vertical center when h > 0
+        assert abs(piv["pivot_x"] - rx_px / 2.0) < 0.05  # type: ignore[index]
+        if h == 0.0:
+            assert abs(piv["pivot_y"] - ry_px / 2.0) < 0.05  # type: ignore[index]
+        else:
+            assert ry_px / 2.0 < piv["pivot_y"] < ry_px  # type: ignore[index]
 
         # All 8 bounding box corners must lie strictly inside frame
         u_half = ortho / 2.0
@@ -114,7 +149,7 @@ def run_self_test() -> int:
                     assert abs(dot(rel, u)) <= u_half + 1e-6  # type: ignore[arg-type]
                     assert abs(dot(rel, v)) <= v_half + 1e-6  # type: ignore[arg-type]
 
-    print("blender_iso_template self-test: PASS (aim vector + 8-corner framing across 5 footprints)")
+    print("blender_iso_template self-test: PASS (aim vector + pivot + 8-corner framing across 5 footprints)")
     return 0
 
 
@@ -181,6 +216,10 @@ def setup_scene(args: argparse.Namespace) -> None:
     if args.render_preview:
         scene.render.filepath = args.render_preview
         bpy.ops.render.render(write_still=True)
+        write_pivot_json(pathlib.Path(args.render_preview).with_suffix(".pivot.json"), params)
+
+    if args.write_pivot:
+        write_pivot_json(pathlib.Path(args.write_pivot), params)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,11 @@ def main() -> int:
         help="Standard Variant A workflow: Reviewer autonomously plans strictly 1 next mission and owns it end-to-end",
     )
     ap.add_argument(
+        "--resume",
+        type=Path,
+        help="Resume an interrupted mission from its .artifacts/orchestrator/<ID>-state.json file",
+    )
+    ap.add_argument(
         "--completed",
         nargs="*",
         default=[],
@@ -51,6 +56,11 @@ def main() -> int:
         choices=("production", "sync-free"),
         default="production",
         help="production = models.json (:batch + sync+cache); sync-free = OpenRouter :free dry-run",
+    )
+    ap.add_argument(
+        "--no-batch",
+        action="store_true",
+        help="Run Auditor/Reviewer in sync+cache instead of OpenRouter :batch (avoids queue wait on single-card audits)",
     )
     ap.add_argument("--budget-usd", type=float, default=None, help="Override run/phase budget cap in USD")
     ap.add_argument("--daily-cap-usd", type=float, default=None, help="Override UTC daily cap in USD (or DEV_DAILY_CAP_USD)")
@@ -83,7 +93,7 @@ def main() -> int:
             print(f"  - {mid}")
         return 0
 
-    if not args.mission and not args.plan_next:
+    if not args.mission and not args.plan_next and not args.resume:
         ap.print_help()
         return 0
 
@@ -92,16 +102,22 @@ def main() -> int:
         return 1
 
     mission = json.loads(args.mission.read_text(encoding="utf-8")) if args.mission else None
+    resume_state = json.loads(args.resume.read_text(encoding="utf-8")) if args.resume else None
     engine = OrchestratorEngine(
         repo_root=repo_root,
         models_cfg=models_cfg,
         roles_cfg=roles_cfg,
         client=client,
         mode=args.mode,
+        no_batch=args.no_batch,
         budget_cap_usd=args.budget_usd,
         daily_cap_usd=args.daily_cap_usd,
     )
-    outcome = engine.run_single_mission(mission=mission, completed_missions=args.completed)
+    outcome = engine.run_single_mission(
+        mission=mission,
+        completed_missions=args.completed,
+        resume_state=resume_state,
+    )
     print(f"OUTCOME={outcome.status} MISSION={outcome.mission_id} COST=${outcome.cost_usd:.4f}")
     print(f"SUMMARY: {outcome.summary}")
     if outcome.report_path:

@@ -26,17 +26,19 @@
 - [Шаблон миссии и задачи](docs/process/MISSION-TEMPLATE.md)
 - [Проект контракта Миссии M1 (Draft)](docs/missions/M1-docker-and-ledger.md)
 - [Чек-лист независимой проверки](docs/process/REVIEW-CHECKLIST.md)
-- [Журнал решений (`FMC-D-001`…`FMC-D-021`)](docs/process/DECISIONS.md)
+- [Журнал решений (`FMC-D-001`…`FMC-D-022`)](docs/process/DECISIONS.md)
 - [Вход для coding-агентов](AGENTS.md)
 - [Детерминированный локальный оркестратор и тиры моделей](tools/orchestrator/models.json)
 - [Профили ролей и зоны записи](tools/orchestrator/roles.json)
 - [Скрипт оркестратора (CLI и HTML-доска)](tools/orchestrator/orchestrator.py)
+- [Боевой раннер оркестратора (`--plan-next`)](tools/orchestrator/run.py)
 - [Утилита вырезки хромакея из `narthex`](tools/art/cutout-chromakey.py)
-- [Шаблон сцены Blender 5.3 (орто-камера 2:1)](tools/art/blender_iso_template.py)
+- [Шаблон сцены Blender 5.3 (орто-камера 2:1 и `.pivot.json`)](tools/art/blender_iso_template.py)
 
 ## Направление
 
 Local-first вместо Arena/ScriptCat/Supabase-моста: Git и GitHub — источник кода,
 фаз, миссий, решений и evidence; Docker Compose — воспроизводимое окружение;
-Python-оркестратор и редкий `Planner` вместо постоянного LLM-Координатора;
-CI и независимая проверка другим семейством моделей — приёмка (`Acceptance Lead`).
+детерминированный Python-оркестратор (`$0`) и подчинённые `Executors`/`Auditors`
+под единоличным руководством `Reviewer` (`run.py --plan-next`);
+CI и кросс-семейная проверка (`Auditor` + 3-семейный `Arbiter` при споре) — приёмка.
