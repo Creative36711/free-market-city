@@ -1,65 +1,87 @@
 {
-  "schema_version": 1,
-  "calibrated_at": "2026-12-02",
-  "note": "Adaptive model matrix (FMC-D-003, FMC-D-007). Update slugs and USD/1M estimates here without changing process docs. Verify live OpenRouter availability before enabling automated API runner (P3).",
+  "schema_version": 2,
+  "calibrated_at": "2026-12-03",
+  "note": "Calibrated against live OpenRouter /api/v1/models (468 models, 90 :batch endpoints). Update slugs and USD/1M estimates here without changing process docs.",
   "dev_tiers": {
     "cheap": {
-      "primary": "deepseek/deepseek-v4.1-flash-1017",
-      "fallback": "anthropic/claude-haiku-5.5",
-      "family": "deepseek",
-      "prompt_cache": true,
-      "max_context_tokens": 128000,
-      "est_input_per_1m_usd": 0.14,
-      "est_cached_input_per_1m_usd": 0.02,
-      "est_output_per_1m_usd": 0.42,
-      "target_share": "~33% routine/scaffolding/unit tasks"
-    },
-    "standard": {
-      "primary": "openai/gpt-6.2-sol",
-      "reasoning": "medium",
-      "fallback": "anthropic/claude-sonnet-5.5",
+      "primary": "openai/gpt-6-luna",
+      "fallback": "deepseek/deepseek-v4.1-flash-1017",
+      "secondary_fallback": "anthropic/claude-haiku-5.5",
       "family": "openai",
       "prompt_cache": true,
-      "max_context_tokens": 260000,
-      "est_input_per_1m_usd": 1.25,
-      "est_cached_input_per_1m_usd": 0.125,
-      "est_output_per_1m_usd": 5.0,
-      "note": "Keep <=272K to avoid long-context pricing cliff"
+      "prefer_batch_50pct": false,
+      "max_context_tokens": 200000,
+      "est_input_per_1m_usd": 0.1,
+      "est_cached_input_per_1m_usd": 0.01,
+      "est_output_per_1m_usd": 0.5,
+      "note": "gpt-6-luna ($0.10/$0.50) has best $/pass; haiku-5.5 has 5x surcharge above 100K tokens; never use :batch on deepseek-v4.1-flash-1017 (3rd-party batch > cheap sync)",
+      "target_share": "~30-35% routine/scaffolding/unit tasks"
+    },
+    "standard": {
+      "primary": "anthropic/claude-sonnet-5.5",
+      "fallback": "openai/gpt-6.2-sol",
+      "family": "anthropic",
+      "prompt_cache": true,
+      "prefer_batch_50pct": false,
+      "max_context_tokens": 250000,
+      "est_input_per_1m_usd": 2.0,
+      "est_cached_input_per_1m_usd": 0.1,
+      "est_output_per_1m_usd": 10.0,
+      "note": "Sync + prompt cache avoids multi-hour batch latency on multi-turn tool loops; keep gpt-6.2-sol <=272K to avoid 2x input surcharge",
+      "target_share": "~50% standard feature tasks"
     },
     "critical": {
       "primary": "anthropic/claude-opus-5.5",
-      "fallback": "openai/gpt-6.2-sol-high",
+      "fallback": "openai/gpt-6.2-sol",
+      "fallback_reasoning": "high",
+      "escalation_ceiling": "openai/gpt-6.2-astra",
       "family": "anthropic",
       "prompt_cache": true,
+      "prefer_batch_50pct": false,
       "max_context_tokens": 200000,
-      "est_input_per_1m_usd": 5.0,
-      "est_cached_input_per_1m_usd": 0.5,
-      "est_output_per_1m_usd": 25.0,
+      "est_input_per_1m_usd": 4.0,
+      "est_cached_input_per_1m_usd": 0.2,
+      "est_output_per_1m_usd": 20.0,
       "target_share": "<=15% tasks (ledger, auth, migrations, crypto)"
     },
-    "planner": {
-      "primary": "openai/gpt-6.1-terra",
-      "fallback": "openai/gpt-6.2-sol",
-      "family": "openai",
+    "reviewer": {
+      "primary": "anthropic/claude-opus-5.5",
+      "fallback": "google/gemini-4-neon",
+      "family": "anthropic",
       "prompt_cache": true,
-      "est_input_per_1m_usd": 0.5,
-      "est_output_per_1m_usd": 2.0
+      "prefer_batch_50pct": true,
+      "est_input_per_1m_usd": 2.0,
+      "est_cached_input_per_1m_usd": 0.1,
+      "est_output_per_1m_usd": 10.0,
+      "note": "Replaces Warden & Coordinator/Planner: owns 1-mission planning, card slicing, B0 oracle rehearsal review, agent feedback resolution, and final acceptance"
     },
     "audit_cross_family": {
+      "when_executor_family_in_anthropic": {
+        "primary": "google/gemini-4-neon",
+        "routine_primary": "google/gemini-4-hydrogen",
+        "fallback": "openai/gpt-6.2-sol",
+        "family": "google",
+        "prefer_batch_50pct": true,
+        "sync_for_base64_images": true,
+        "est_input_per_1m_usd": 1.5,
+        "est_output_per_1m_usd": 7.5
+      },
       "when_executor_family_in_openai_or_deepseek": {
         "primary": "anthropic/claude-sonnet-5.5",
         "fallback": "google/gemini-4-neon",
         "family": "anthropic",
         "prefer_batch_50pct": true,
-        "est_input_per_1m_usd": 3.0,
-        "est_output_per_1m_usd": 15.0
+        "sync_for_base64_images": true,
+        "est_input_per_1m_usd": 1.0,
+        "est_output_per_1m_usd": 5.0
       },
-      "when_executor_family_in_anthropic": {
-        "primary": "google/gemini-4-neon",
+      "when_executor_family_in_google": {
+        "primary": "anthropic/claude-sonnet-5.5",
         "fallback": "openai/gpt-6.2-sol",
-        "family": "google",
+        "family": "anthropic",
         "prefer_batch_50pct": true,
-        "est_input_per_1m_usd": 1.25,
+        "sync_for_base64_images": true,
+        "est_input_per_1m_usd": 1.0,
         "est_output_per_1m_usd": 5.0
       }
     },
@@ -67,33 +89,92 @@
       {
         "model": "google/gemini-4-neon",
         "family": "google",
-        "prefer_batch_50pct": true
+        "prefer_batch_50pct": true,
+        "supports_vision": true
       },
       {
-        "model": "anthropic/claude-sonnet-5.5",
-        "family": "anthropic",
-        "prefer_batch_50pct": true
+        "model": "google/gemini-4-hydrogen",
+        "family": "google",
+        "prefer_batch_50pct": true,
+        "supports_vision": true,
+        "routine_only": true
       },
       {
         "model": "openai/gpt-6.2-sol",
         "family": "openai",
-        "prefer_batch_50pct": true
+        "prefer_batch_50pct": true,
+        "supports_vision": true
+      },
+      {
+        "model": "anthropic/claude-sonnet-5.5",
+        "family": "anthropic",
+        "prefer_batch_50pct": true,
+        "supports_vision": true
       }
     ],
-    "acceptance": {
-      "primary": "anthropic/claude-opus-5.5",
-      "fallback": "openai/gpt-6.2-sol-high",
-      "family": "anthropic",
+    "arbiter": {
+      "note": "External 3rd-family arbiter invoked only on attempt-2 dispute or deadlock before attempt 3",
       "prefer_batch_50pct": true,
-      "est_input_per_1m_usd": 5.0,
-      "est_output_per_1m_usd": 25.0
+      "candidates": [
+        {
+          "model": "google/gemini-4-neon",
+          "family": "google",
+          "est_batch_input_per_1m_usd": 1.5,
+          "est_batch_output_per_1m_usd": 7.5
+        },
+        {
+          "model": "openai/gpt-6.2-sol",
+          "family": "openai",
+          "est_batch_input_per_1m_usd": 1.0,
+          "est_batch_output_per_1m_usd": 5.0
+        },
+        {
+          "model": "anthropic/claude-opus-5.5",
+          "family": "anthropic",
+          "est_batch_input_per_1m_usd": 2.0,
+          "est_batch_output_per_1m_usd": 10.0
+        }
+      ],
+      "heavy_escalation": [
+        {
+          "model": "openai/gpt-6.2-astra",
+          "family": "openai",
+          "est_batch_input_per_1m_usd": 4.0,
+          "est_batch_output_per_1m_usd": 20.0
+        },
+        {
+          "model": "anthropic/claude-fable-5.2",
+          "family": "anthropic",
+          "est_batch_input_per_1m_usd": 4.0,
+          "est_batch_output_per_1m_usd": 20.0
+        }
+      ]
     },
     "art_gen": {
       "primary": "google/gemini-nano-banana-2.1",
-      "prefer_batch_50pct": true,
-      "est_per_1k_image_batch_usd": 0.0168,
-      "note": "Use only after local Blender 5.3 CUDA pass on GTX 1050 Ti"
+      "prefer_batch_50pct": false,
+      "est_per_1k_image_usd": 0.034,
+      "note": "Local Blender 5.3 CUDA first ($0); Tripo Starter ($5 1-mo batch) only in M7 if complex props are needed, always re-rendered in blender_iso_template.py"
     }
+  },
+  "retry_policy": {
+    "max_attempts_per_card": 3,
+    "internal_oracle_self_repair_per_attempt": 1,
+    "tier_escalation": {
+      "cheap": "standard",
+      "standard": "critical",
+      "critical": "critical"
+    },
+    "require_structured_blocking_findings": true,
+    "claim_freeze_after_attempt_1": true,
+    "arbiter_or_reviewer_before_attempt_3": true,
+    "max_spec_revisions_per_card": 1,
+    "hard_stop_status_after_attempt_3": "HARD_BLOCKED"
+  },
+  "batch_policy": {
+    "use_batch_for": ["reviewer", "auditor_text", "arbiter"],
+    "use_sync_for": ["executor_multi_turn", "auditor_vision_base64", "urgent_blocking_clarification"],
+    "never_batch_models": ["deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3", "openai/gpt-oss-20b"]
   },
   "risk_path_triggers": [
     {
@@ -143,7 +224,8 @@
       "deterministic_fallback_on_error_or_cap": true
     },
     "budget_guardrails_usd": {
-      "dev_daily_cap": 3.0,
+      "dev_phase_cap": 15.0,
+      "dev_daily_cap": 5.0,
       "game_daily_cap": 1.0
     }
   }

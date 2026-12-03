@@ -43,10 +43,10 @@ def validate_models_config(cfg: dict[str, Any]) -> list[str]:
         "cheap",
         "standard",
         "critical",
-        "planner",
+        "reviewer",
         "audit_cross_family",
         "audit_candidates",
-        "acceptance",
+        "arbiter",
     }
     tiers = cfg.get("dev_tiers")
     if not isinstance(tiers, dict):
@@ -54,6 +54,19 @@ def validate_models_config(cfg: dict[str, Any]) -> list[str]:
     missing = required_tiers - set(tiers.keys())
     if missing:
         errors.append(f"models.json: missing dev_tiers keys: {sorted(missing)}")
+    retry_policy = cfg.get("retry_policy")
+    if not isinstance(retry_policy, dict):
+        errors.append("models.json: missing 'retry_policy' object")
+    else:
+        max_att = retry_policy.get("max_attempts_per_card")
+        if not isinstance(max_att, int) or not (1 <= max_att <= 3):
+            errors.append("models.json: 'retry_policy.max_attempts_per_card' must be integer in [1, 3]")
+        esc = retry_policy.get("tier_escalation", {})
+        for k in ("cheap", "standard", "critical"):
+            if k not in esc:
+                errors.append(f"models.json: 'retry_policy.tier_escalation' missing '{k}'")
+    if not isinstance(cfg.get("batch_policy"), dict):
+        errors.append("models.json: missing 'batch_policy' object")
     if not isinstance(cfg.get("risk_path_triggers"), list) or not cfg["risk_path_triggers"]:
         errors.append("models.json: 'risk_path_triggers' must be a non-empty list")
     game_rt = cfg.get("game_runtime", {})
@@ -172,6 +185,8 @@ def resolve_card_routing(card: dict[str, Any], models_cfg: dict[str, Any]) -> di
     audit_map = dev_tiers["audit_cross_family"]
     if exec_family == "anthropic":
         audit_cfg = audit_map["when_executor_family_in_anthropic"]
+    elif exec_family == "google" and "when_executor_family_in_google" in audit_map:
+        audit_cfg = audit_map["when_executor_family_in_google"]
     else:
         audit_cfg = audit_map["when_executor_family_in_openai_or_deepseek"]
 
@@ -184,6 +199,45 @@ def resolve_card_routing(card: dict[str, Any], models_cfg: dict[str, Any]) -> di
         "auditor_role": auditor_role,
         "gate": gate,
     }
+
+
+def resolve_escalated_tier(
+    current_tier: str,
+    attempt: int,
+    models_cfg: dict[str, Any],
+) -> tuple[str, str, str]:
+    """Escalate executor tier on rework attempts and enforce max_attempts <= 3."""
+    policy = models_cfg["retry_policy"]
+    max_att = int(policy["max_attempts_per_card"])
+    if attempt > max_att:
+        return "HARD_BLOCKED", "—", "—"
+    tier = current_tier
+    if attempt >= 2:
+        tier = policy["tier_escalation"].get(current_tier, "critical")
+    if attempt >= 3:
+        tier = "critical"
+    exec_cfg = models_cfg["dev_tiers"][tier]
+    return tier, str(exec_cfg["primary"]), str(exec_cfg.get("family", "openai"))
+
+
+def resolve_arbiter_model(
+    executor_family: str,
+    auditor_family: str,
+    models_cfg: dict[str, Any],
+    heavy: bool = False,
+) -> tuple[str, str]:
+    """Select an external 3rd-family arbiter disjoint from both executor and auditor."""
+    arb_cfg = models_cfg["dev_tiers"]["arbiter"]
+    pool = arb_cfg.get("heavy_escalation", []) if heavy else arb_cfg.get("candidates", [])
+    used = {executor_family, auditor_family}
+    for cand in pool:
+        if cand["family"] not in used:
+            return str(cand["model"]), str(cand["family"])
+    for cand in arb_cfg.get("candidates", []):
+        if cand["family"] not in used:
+            return str(cand["model"]), str(cand["family"])
+    first = arb_cfg["candidates"][0]
+    return str(first["model"]), str(first["family"])
 
 
 def _resolve_audit_card_model(
@@ -552,7 +606,18 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
     assert any("uncovered criteria by executor cards" in e for e in bad_errs), bad_errs
     assert any("parallel scope overlap between 'K1'" in e for e in bad_errs), bad_errs
     assert any("violates cross-family rule" in e for e in bad_errs), bad_errs
-    print("self-test: PASS (roles/globs, concurrency cap, Draft status, cross-family audit, overlap, 'all')")
+
+    # Retry escalation & 3rd-family arbiter invariants
+    t2, _, _ = resolve_escalated_tier("cheap", 2, models_cfg)
+    t3, _, _ = resolve_escalated_tier("standard", 3, models_cfg)
+    t4, _, _ = resolve_escalated_tier("critical", 4, models_cfg)
+    assert t2 == "standard" and t3 == "critical" and t4 == "HARD_BLOCKED"
+    arb_m, arb_f = resolve_arbiter_model("anthropic", "google", models_cfg)
+    assert arb_f == "openai" and arb_m == "openai/gpt-6.2-sol"
+    arb_m2, arb_f2 = resolve_arbiter_model("anthropic", "openai", models_cfg)
+    assert arb_f2 == "google" and arb_m2 == "google/gemini-4-neon"
+
+    print("self-test: PASS (roles/globs, concurrency cap, Draft status, cross-family audit/arbiter, escalation cap=3, overlap, 'all')")
     return 0
 
 
