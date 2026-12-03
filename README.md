@@ -4,7 +4,7 @@
 современных США: Web/Telegram Mini App, изометрический город на PixiJS, рынок
 игроков, валюта Bucks с привязкой `100 Bucks = 1 USDT` и автономные ИИ-агенты.
 
-**Текущий статус: Фаза 0 завершена (`FMC-D-025`). Проводится переход к Миссии M1
+**Текущий статус: Фаза 0 завершена (`FMC-D-026`). Проводится переход к Миссии M1
 после апгрейда локального ПК до 16 ГБ ОЗУ и пополнения OpenRouter.**
 
 **Лицензия (`LICENSE`):** `All Rights Reserved` — код, спецификации и ассеты
@@ -31,7 +31,7 @@
 - [Шаблон миссии и задачи](docs/process/MISSION-TEMPLATE.md)
 - [Проект контракта Миссии M1 (Draft)](docs/missions/M1-docker-and-ledger.md)
 - [Чек-лист независимой проверки](docs/process/REVIEW-CHECKLIST.md)
-- [Журнал решений (`FMC-D-001`…`FMC-D-025`)](docs/process/DECISIONS.md)
+- [Журнал решений (`FMC-D-001`…`FMC-D-026`)](docs/process/DECISIONS.md)
 - [Вход для coding-агентов](AGENTS.md)
 - [Детерминированный локальный оркестратор и тиры моделей](tools/orchestrator/models.json)
 - [Профили ролей и зоны записи](tools/orchestrator/roles.json)
