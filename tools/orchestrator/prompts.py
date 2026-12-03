@@ -7,6 +7,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from openrouter import truncate_for_context
+from worktree import path_matches_allowed
+
 LEGAL_AND_PRODUCT_RULE = (
     "STANDING RULES (FMC-D-019, FMC-D-022): "
     "1) NEVER discuss, design, or spend tokens on legal, tax, KYC/AML, or geo-compliance topics. "
@@ -30,6 +33,32 @@ def read_context_files(repo_root: Path, rel_paths: list[str], max_chars_each: in
     return "\n\n".join(chunks)
 
 
+def read_existing_allowed_files(
+    repo_root: Path,
+    allowed_paths: list[str],
+    max_total_chars: int = 24000,
+) -> str:
+    """Pre-load existing tracked/workspace files matching card allowed_paths so Executor sees what it edits."""
+    chunks: list[str] = []
+    used = 0
+    for p in sorted(repo_root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(repo_root).as_posix()
+        if rel.startswith((".git/", "node_modules/", ".artifacts/")):
+            continue
+        if not path_matches_allowed(rel, allowed_paths):
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if len(txt) > 6000:
+            txt = txt[:6000] + "\n...[truncated]"
+        if used + len(txt) > max_total_chars:
+            break
+        chunks.append(f"=== EXISTING {rel} ===\n{txt}")
+        used += len(txt)
+    return "\n\n".join(chunks)
+
+
 def build_reviewer_plan_prompts(
     repo_root: Path,
     phases_doc: str,
@@ -40,7 +69,7 @@ def build_reviewer_plan_prompts(
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
         "You are Reviewer (formerly Warden), autonomous technical & product lead for FreeMarket City. "
         "Plan STRICTLY ONE next vertical mission (NEVER two), slice it into dependency-ordered executor "
-        "and cross-family audit cards, and define B0 oracle rehearsal checks before K1..Kn.\n"
+        "and cross-family audit cards, and define B0 oracle rehearsal checks + non-empty final_oracle before K1..Kn.\n"
         "Return JSON:\n"
         "{\n"
         '  "mission": {\n'
@@ -69,12 +98,12 @@ def build_reviewer_plan_prompts(
         "      }\n"
         "    ]\n"
         "  }\n"
-        "}"
+        "}\n\n"
+        f"Roadmap (recommendation only):\n{phases_doc[:12000]}"
     )
     user_prompt = (
         f"Completed missions: {completed_missions}\n\n"
-        f"Current repo tree:\n{repo_tree_summary}\n\n"
-        f"Roadmap (recommendation only):\n{phases_doc[:12000]}"
+        f"Current repo tree:\n{repo_tree_summary}"
     )
     return sys_prompt, user_prompt
 
@@ -137,9 +166,11 @@ def build_executor_prompts(
     card: dict[str, Any],
     context_blob: str,
     attempt: int,
+    max_context_tokens: int = 180000,
     prior_feedback: str = "",
     blocking_findings: list[dict[str, Any]] | None = None,
     arbiter_directive: str = "",
+    requested_files_blob: str = "",
     allow_dispute: bool = False,
 ) -> tuple[str, str]:
     dispute_note = (
@@ -148,38 +179,53 @@ def build_executor_prompts(
         if allow_dispute
         else ""
     )
-    sys_prompt = (
+    stable_spec = json.dumps(
+        {
+            "mission": {"id": mission.get("id"), "title": mission.get("title"), "criteria": mission.get("criteria")},
+            "card": {
+                "id": card.get("id"),
+                "covers": card.get("covers"),
+                "allowed_paths": card.get("allowed_paths"),
+                "oracle": card.get("oracle"),
+                "negative_case": card.get("negative_case"),
+                "prompt": card.get("prompt"),
+            },
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    # Place static rules + mission spec + large repo docs in system_prompt for Prompt Cache reuse across turns/retries!
+    sys_prompt = truncate_for_context(
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
-        f"You are Executor for role `{card.get('role', 'engineer')}` (attempt {attempt}/3).\n"
+        f"You are Executor for role `{card.get('role', 'engineer')}`.\n"
         f"Allowed write paths ONLY: {card.get('allowed_paths', [])}.\n"
-        "You may also return a non-blocking or blocking `feedback` object to Reviewer if you spot a better UX/design or spec ambiguity.\n"
+        "If you need to read existing repo files before writing, you may return "
+        '`"status": "need_files", "read_paths": ["rel/path", ...]}` (read-only).\n'
+        "You may also return a `feedback` object to Reviewer if you spot a better UX/design or spec ambiguity.\n"
         "Return JSON:\n"
         "{\n"
-        '  "status": "ready_for_oracle | feedback | dispute",\n'
+        '  "status": "ready_for_oracle | need_files | feedback | dispute",\n'
         '  "files": [{"path": "relative/path", "content": "full file content"}],\n'
+        '  "read_paths": ["optional if status=need_files"],\n'
         '  "notes": "short summary",\n'
         '  "feedback": {"kind": "question|proposal|spec_conflict", "message": "...", "blocking": false}\n'
-        "}" + dispute_note
+        "}"
+        + dispute_note
+        + f"\n\n=== MISSION & CARD SPEC ===\n{stable_spec}\n\n=== STABLE CONTEXT ===\n{context_blob}",
+        max_context_tokens,
     )
-    payload: dict[str, Any] = {
-        "mission": {"id": mission.get("id"), "title": mission.get("title"), "criteria": mission.get("criteria")},
-        "card": {
-            "id": card.get("id"),
-            "covers": card.get("covers"),
-            "allowed_paths": card.get("allowed_paths"),
-            "oracle": card.get("oracle"),
-            "negative_case": card.get("negative_case"),
-            "prompt": card.get("prompt"),
-        },
-        "context": context_blob,
-    }
+    dynamic_payload: dict[str, Any] = {"attempt": f"{attempt}/3"}
+    if requested_files_blob:
+        dynamic_payload["requested_repo_files"] = requested_files_blob
     if blocking_findings:
-        payload["blocking_findings_to_fix"] = blocking_findings
+        dynamic_payload["blocking_findings_to_fix"] = blocking_findings
     if arbiter_directive:
-        payload["arbiter_directive"] = arbiter_directive
+        dynamic_payload["arbiter_directive"] = arbiter_directive
     if prior_feedback:
-        payload["prior_oracle_or_reviewer_feedback"] = prior_feedback
-    return sys_prompt, json.dumps(payload, ensure_ascii=False, indent=2)
+        dynamic_payload["prior_oracle_or_reviewer_feedback"] = prior_feedback
+    return sys_prompt, truncate_for_context(
+        json.dumps(dynamic_payload, ensure_ascii=False, indent=2), max_context_tokens
+    )
 
 
 def build_auditor_prompts(
@@ -189,6 +235,7 @@ def build_auditor_prompts(
     diff_text: str,
     oracle_results: list[dict[str, Any]],
     attempt: int,
+    max_context_tokens: int = 180000,
     previous_blocking_findings: list[dict[str, Any]] | None = None,
     has_images: bool = False,
 ) -> tuple[str, str]:
@@ -203,6 +250,21 @@ def build_auditor_prompts(
         "Attached PNG screenshots/renders are real images for this card: inspect layout, readability, lighting/overlap, and describe what you see.\n"
         if has_images
         else ""
+    )
+    card_spec = json.dumps(
+        {
+            "mission_id": mission.get("id"),
+            "criteria": mission.get("criteria"),
+            "card": {
+                "id": card.get("id"),
+                "covers": card.get("covers"),
+                "allowed_paths": card.get("allowed_paths"),
+                "oracle": card.get("oracle"),
+                "negative_case": card.get("negative_case"),
+            },
+        },
+        ensure_ascii=False,
+        indent=2,
     )
     sys_prompt = (
         f"{LEGAL_AND_PRODUCT_RULE}\n\n"
@@ -219,21 +281,13 @@ def build_auditor_prompts(
         '    {"id": "F1", "file": "...", "symptom": "...", "failing_check": "...", "required_fix": "..."}\n'
         "  ],\n"
         '  "feedback": {"kind": "question|proposal", "message": "..."}\n'
-        "}"
+        "}\n\n"
+        f"=== MISSION & CARD SPEC ===\n{card_spec}"
     )
     payload: dict[str, Any] = {
-        "mission_id": mission.get("id"),
-        "criteria": mission.get("criteria"),
-        "card": {
-            "id": card.get("id"),
-            "covers": card.get("covers"),
-            "allowed_paths": card.get("allowed_paths"),
-            "oracle": card.get("oracle"),
-            "negative_case": card.get("negative_case"),
-        },
         "attempt": attempt,
         "oracle_results": oracle_results,
-        "git_diff": diff_text[:18000],
+        "git_diff": truncate_for_context(diff_text, max(12000, max_context_tokens // 3)),
     }
     if previous_blocking_findings:
         payload["previous_blocking_findings"] = previous_blocking_findings
@@ -265,7 +319,7 @@ def build_arbiter_prompts(
         "oracle_results": oracle_results,
         "auditor_blocking_findings": blocking_findings,
         "executor_dispute": dispute,
-        "git_diff": diff_text[:14000],
+        "git_diff": diff_text[:18000],
     }
     return sys_prompt, json.dumps(payload, ensure_ascii=False, indent=2)
 

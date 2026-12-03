@@ -264,13 +264,23 @@ def validate_mission(
     mission: dict[str, Any],
     models_cfg: dict[str, Any],
     roles_cfg: dict[str, Any] | None = None,
+    enforce_executable_contract: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Validate mission contract invariants and compute ready/held card states."""
     errors: list[str] = []
     mission_status = mission.get("status", "Draft")
+    must_be_executable = enforce_executable_contract or mission_status != "Draft"
     criteria = set(mission.get("criteria", {}).keys())
     if not criteria:
         errors.append("mission has no criteria (c1..cn)")
+
+    if must_be_executable:
+        final_oracle = mission.get("final_oracle")
+        if not isinstance(final_oracle, list) or not any(str(x).strip() for x in final_oracle):
+            errors.append("mission missing non-empty 'final_oracle' commands")
+        rehearsal = mission.get("rehearsal_checks")
+        if not isinstance(rehearsal, list) or not rehearsal:
+            errors.append("mission missing non-empty 'rehearsal_checks'")
 
     cards = mission.get("cards", [])
     if not cards:
@@ -298,6 +308,16 @@ def validate_mission(
         expected_kind = "audit" if is_audit else "executor"
         if is_audit:
             has_audit_card = True
+
+        if must_be_executable:
+            oracle_cmds = card.get("oracle")
+            if not isinstance(oracle_cmds, list) or not any(str(x).strip() for x in oracle_cmds):
+                errors.append(f"card '{cid}' missing non-empty 'oracle' commands")
+            if not is_audit:
+                if not str(card.get("prompt", "")).strip():
+                    errors.append(f"executor card '{cid}' missing non-empty 'prompt'")
+                if not str(card.get("negative_case", "")).strip():
+                    errors.append(f"executor card '{cid}' missing non-empty 'negative_case'")
 
         # Role & allowed_write_globs check (B4)
         role_id = card.get("role")
@@ -516,6 +536,10 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
         "id": "M-SELFTEST-OK",
         "status": "Ready",
         "criteria": {"c1": "DB ledger", "c2": "UI canvas"},
+        "rehearsal_checks": [
+            {"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}
+        ],
+        "final_oracle": ["pnpm test && pnpm typecheck"],
         "cards": [
             {
                 "id": "K1",
@@ -523,6 +547,9 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
                 "covers": ["c1"],
                 "depends_on": [],
                 "allowed_paths": ["packages/db/migrations/"],
+                "prompt": "Create initial migrations",
+                "oracle": ["pnpm --filter @fmc/db test"],
+                "negative_case": "Invalid migration rollback fails",
                 "status": "Queued",
             },
             {
@@ -531,6 +558,9 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
                 "covers": ["c2"],
                 "depends_on": ["K1"],
                 "allowed_paths": ["apps/web/src/**"],
+                "prompt": "Create canvas shell",
+                "oracle": ["pnpm --filter @fmc/web build"],
+                "negative_case": "Typecheck fails on broken view",
                 "status": "Queued",
             },
             {
@@ -540,6 +570,7 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
                 "covers": ["all"],
                 "depends_on": ["K1", "K2"],
                 "allowed_paths": ["docs/evidence/**"],
+                "oracle": ["pnpm test"],
                 "status": "Queued",
             },
         ],
@@ -554,9 +585,32 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
 
     # Draft mission must NOT mark unblocked cards Ready
     draft_m = {**sample_ok, "status": "Draft"}
-    errs_d, enriched_d = validate_mission(draft_m, models_cfg, roles_cfg)
+    errs_d, enriched_d = validate_mission(draft_m, models_cfg, roles_cfg, enforce_executable_contract=True)
     assert not errs_d
     assert enriched_d[0]["computed_state"].startswith("Draft")
+
+    # Executable contract negative test: Ready mission missing final_oracle/rehearsal/prompt/oracle must fail
+    empty_contract_m = {
+        "id": "M-EMPTY-ORACLE",
+        "status": "Ready",
+        "criteria": {"c1": "X"},
+        "cards": [
+            {
+                "id": "K1",
+                "role": "bootstrap_workspace_engineer",
+                "covers": ["c1"],
+                "depends_on": [],
+                "allowed_paths": ["apps/worker/**"],
+                "status": "Queued",
+            }
+        ],
+    }
+    ec_errs, _ = validate_mission(empty_contract_m, models_cfg, roles_cfg)
+    assert any("final_oracle" in e for e in ec_errs), ec_errs
+    assert any("rehearsal_checks" in e for e in ec_errs), ec_errs
+    assert any("missing non-empty 'oracle'" in e for e in ec_errs), ec_errs
+    assert any("missing non-empty 'prompt'" in e for e in ec_errs), ec_errs
+    assert any("missing non-empty 'negative_case'" in e for e in ec_errs), ec_errs
 
     # Negative tests:
     # 1) Wrong role scope, 2) >2 In Progress executors, 3) Uncovered c2 despite audit 'all',
@@ -627,7 +681,9 @@ def _load_all_missions(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) ->
     if MISSIONS_DIR.exists():
         for path in sorted(MISSIONS_DIR.glob("*.json")):
             mission = load_json(path)
-            errs, enriched = validate_mission(mission, models_cfg, roles_cfg)
+            errs, enriched = validate_mission(
+                mission, models_cfg, roles_cfg, enforce_executable_contract=True
+            )
             if errs:
                 errs_all.extend(f"({path.name}): {e}" for e in errs)
             missions_data.append((mission.get("id", path.stem), mission.get("status", "Draft"), enriched))

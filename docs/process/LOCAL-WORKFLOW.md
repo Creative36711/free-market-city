@@ -238,8 +238,14 @@ LLM-`Planner` полностью убраны.
 - **P0 (закрыто):** правила мира, фазы, стилевой бриф, статический валидатор
   `tools/orchestrator/orchestrator.py` и базовый `:free` dry-run в
   `Creative36711/fmc-pipeline-dryrun` пройдены успешно.
-- **P1a (следующий шаг — до `M1`):** реализовать боевой локальный оркестратор
-  (цикл `Reviewer (1 миссия) → B0 Репетиция оракула → Worktree Executors → Cross-family Batch/Vision Auditors → Arbiter 3-го семейства / Circuit Breaker → Reviewer Final Acceptance → Stop & Wait for Owner`) и обкатать его на `fmc-pipeline-dryrun`.
-- **P1b (Фаза 1 · Миссия `M1`):** перевести `M1` в `Ready` и пройти первую
-  боевую миссию (`Docker + Ledger`) на новом оркестраторе.
+- **P1a (реализовано и проверено на Windows `--mode sync-free`):** боевой
+  локальный оркестратор (`tools/orchestrator/{openrouter,worktree,prompts,engine,run,test_engine}.py`:
+  цикл `Reviewer (1 миссия) → B0 Репетиция оракула → Worktree Executors → Cross-family Batch/Vision Auditors → Arbiter 3-го семейства / Circuit Breaker → Reviewer Final Acceptance → Stop & Wait for Owner`,
+  персистентный `DEV_DAILY_CAP_USD`, защита от двойной траты batch, строгие
+  контрактные гарды) реализован, прошёл mock-suite (`test_engine.py`) и
+  живой `:free` прогон на `DESKTOP-SSQ5QLF`.
+- **P1b (Фаза 1 · Миссия `M1` — ждёт запуска Docker Desktop и пополнения OpenRouter кредитов):**
+  перевести `M1` в `Ready` (после подтверждения Владельца и пополнения
+  баланса OpenRouter для `--mode production`) и пройти первую боевую
+  миссию (`Docker + Ledger`).
 - **P2:** замерить реальный расход/кэш/batch-латентность на `M1–M2` и убрать лишнее.

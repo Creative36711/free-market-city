@@ -29,11 +29,20 @@
   - повтор с **совпадающим** `request_hash` возвращает сохранённый результат
     без новой проводки; повтор с **другим** `request_hash` отклоняется
     ошибкой **`409 idempotency_key_conflict`**.
-- **Прямой `UPDATE balance` запрещён + сверка (`reconcile_ledger()`):** баланс
-  обновляется исключительно вместе с вставкой в `ledger_postings` внутри одной
-  транзакции (блокировка `SELECT ... FOR UPDATE` в детерминированном порядке
-  по `account_id`); для проверки целостности предусмотрена функция сверки
-  `cached_balance == SUM(ledger_postings.delta)` по всем счетам.
+- **Прямой `UPDATE balance` запрещён + БД-триггер `cached_balance` + сверка (`reconcile_ledger()`):**
+  `ledger_accounts.cached_balance` обновляется **исключительно БД-триггером**
+  `AFTER INSERT ON ledger_postings` внутри той же транзакции (блокировка
+  `SELECT ... FOR UPDATE` по `account_id` в детерминированном порядке; прямой
+  `UPDATE ledger_accounts SET cached_balance = ...` из прикладного кода
+  блокируется через session GUC `SET LOCAL fmc.ledger_internal = 'on'` и
+  триггер `BEFORE UPDATE OF cached_balance ON ledger_accounts`); для проверки
+  целостности предусмотрена функция сверки `cached_balance == SUM(ledger_postings.delta)`
+  по всем счетам.
+- **Иерархия регионов (`regions`):** с M1 заводится таблица `regions(id, slug,
+  name, parent_id REFERENCES regions(id), tier, center_x, center_y, created_at)`
+  с seed-записью первого квартала (`downtown-01`), чтобы `district_treasury` и
+  `tax_obligations.region_id` сразу ссылались на валидный `region_id` без
+  миграционного долга перед M8–M9.
 - **Граница внешнего резерва:** внутренняя двойная запись гарантирует
   согласованность внутренней книги; в Фазе 5 поверх неё добавляется отдельная
   независимая сверка с внешним on-chain резервом (`TVL`).

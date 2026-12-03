@@ -19,6 +19,13 @@ from orchestrator import load_json, validate_models_config, validate_roles_confi
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     ap = argparse.ArgumentParser(description="FreeMarket City live local orchestrator")
     ap.add_argument("--repo-root", type=Path, default=ORCH_DIR.parents[1], help="Target git repository root")
     ap.add_argument("--models", type=Path, default=ORCH_DIR / "models.json", help="Path to models.json")
@@ -37,7 +44,8 @@ def main() -> int:
         default="production",
         help="production = models.json (:batch + sync+cache); sync-free = OpenRouter :free dry-run",
     )
-    ap.add_argument("--budget-usd", type=float, default=None, help="Override budget circuit-breaker cap in USD")
+    ap.add_argument("--budget-usd", type=float, default=None, help="Override run/phase budget cap in USD")
+    ap.add_argument("--daily-cap-usd", type=float, default=None, help="Override UTC daily cap in USD (or DEV_DAILY_CAP_USD)")
     ap.add_argument("--list-free", action="store_true", help="Print currently available OpenRouter :free models")
     args = ap.parse_args()
 
@@ -53,7 +61,12 @@ def main() -> int:
         return 1
 
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    client = OpenRouterClient(api_key=api_key, models_cfg=models_cfg)
+    daily_spend_path = repo_root / ".artifacts" / "orchestrator" / "daily-spend.json"
+    client = OpenRouterClient(
+        api_key=api_key,
+        models_cfg=models_cfg,
+        daily_spend_path=daily_spend_path,
+    )
 
     if args.list_free:
         free_ids = client.fetch_free_models()
@@ -78,6 +91,7 @@ def main() -> int:
         client=client,
         mode=args.mode,
         budget_cap_usd=args.budget_usd,
+        daily_cap_usd=args.daily_cap_usd,
     )
     outcome = engine.run_single_mission(mission=mission, completed_missions=args.completed)
     print(f"OUTCOME={outcome.status} MISSION={outcome.mission_id} COST=${outcome.cost_usd:.4f}")
