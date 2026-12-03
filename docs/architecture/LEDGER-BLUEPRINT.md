@@ -1,9 +1,10 @@
 # FreeMarket City · схема счетов Ledger и обязательств (до M1)
 
-Статус: **утверждённый blueprint Фазы 0 (`FMC-D-016`, уточнено `FMC-D-017`, `FMC-D-019`, `FMC-D-020`)**.
+Статус: **утверждённый blueprint Фазы 0 (`FMC-D-016`, уточнено `FMC-D-017`, `FMC-D-019`, `FMC-D-020`, `FMC-D-023`)**.
 Фиксирует точную структуру двойной записи, БД-триггеры целостности,
-правила `idempotency_key`, лимиты субсидий и антифрод-поля до первой миграции
-в Миссии M1.
+правила `idempotency_key`, фискальный коридор ИИ-Мэра, реферальный аккумулятор
+`micro-Bucks`, лимиты субсидий/`marketing_pool` и антифрод-поля до первой
+миграции в Миссии M1.
 
 ---
 
@@ -60,11 +61,30 @@
 | `business_cashbox` | `business` | **Отдельный счёт предприятия** (не личный `user_pocket` владельца!). Выручка, выплата зарплат, `Property Tax` и цель ограблений бизнеса (в т.ч. когда владелец в КПЗ). |
 | `escrow_order` | `order` | Временная блокировка Bucks под активный лимитный ордер на покупку в биржевом стакане. |
 | `escrow_auction` | `auction` | Временная блокировка ставки на 12-часовом аукционе выкупа (перебитая ставка мгновенно возвращается в `user_pocket`). |
-| `district_treasury` | `region` | Публичная казна квартала/района (`2%` от сделок, штрафы, налоги, выручка от выкупа зданий). |
-| `platform_revenue` | `system` | Доход платформы (`3%` базовая доля админа после вычета доли реферала и **`5%` комиссия при выводе средств**). |
-| `referral_payable` | `user` | Начисленная партнёру доля (`50%` от доли админа при наличии реферера; выплата/перевод по правилам вывода). |
+| `district_treasury` | `region` | Публичная казна квартала/района (`100%` бытового налога `1–5%` за вычетом `15%` реферала, `1–3%` стакана, `70%` престижа, `95%` аукционов выкупа, налог на имущество, штрафы/залоги). Защищена неприкосновенной 14-дневной подушкой `reserve_floor`. |
+| `platform_revenue` | `system` | Чистый доход платформы (`2%` стакана, `30%` престижа, `5%` аукциона выкупа, **`5%` комиссия при выводе средств**, плюс `0–30%` дивиденд профицита Казны сверх `reserve_floor`). Пока `marketing_pool < 20 000 Bucks`, `25%` поступлений сюда автоматически дозаправляют `marketing_pool`. |
+| `referral_payable` | `user` | Начисленная партнёру доля (**Вариант Б, `FMC-D-023`**: `2%` мгновенно с чистого прироста депозитов из `marketing_pool` + `15%` пожизненно от всех городских налогов и комиссий платформы, выплачиваемых игроком). |
+| `marketing_pool` | `system` | Оборотный буфер для мгновенных **`2%` депозитных выплат** партнёрам (`CHECK (cached_balance >= 0)`). Стартово пополняется владельцем (`$50–$100` из `external_custody_liability`) и далее автопополняется на `25%` от выручки `platform_revenue` до цели `20 000 Bucks` (`$200`). |
 | `subsidy_reserve` | `system` | Недельный резерв дотаций владельца (**строго до `3 400 Bucks/нед`**, пн–вс `UTC`, без месячного буфера — `FMC-D-021`); **пополняется явной проводкой владельца из подтверждённого входящего резерва (`external_custody_liability`)**, никогда не «рисуется» из воздуха. |
 | `external_custody_liability` | `system` | Контр-счёт внешнего резерва (`TON/BEP-20/TRC-20` в Фазе 5+ и `test-faucet` в Волнах 0–2). |
+
+---
+
+## 2a. Фискальная политика ИИ-Мэра, дивиденд Казны и реферальный учёт (`FMC-D-023`)
+
+1. **Таблица `fiscal_policies` (жёсткий коридор в PostgreSQL через `CHECK`):**
+   - `region_id UUID PRIMARY KEY REFERENCES regions(id)`
+   - `domestic_tax_bps INT NOT NULL DEFAULT 300 CHECK (domestic_tax_bps BETWEEN 100 AND 500)` (`1%–5%` на бытовые сделки)
+   - `orderbook_treasury_bps INT NOT NULL DEFAULT 300 CHECK (orderbook_treasury_bps BETWEEN 100 AND 300)` (`1%–3%` в Казну + фикс `200 bps` = `2%` Платформе)
+   - `property_tax_mult_bps INT NOT NULL DEFAULT 10000 CHECK (property_tax_mult_bps BETWEEN 5000 AND 15000)` (`0.5×–1.5×`)
+   - `surplus_dividend_bps INT NOT NULL DEFAULT 0 CHECK (surplus_dividend_bps BETWEEN 0 AND 3000)` (`0%–30%` с излишка Казны сверх 14-дневной подушки)
+   - `last_adjusted_at TIMESTAMPTZ` (кулдаун не чаще 1 раза в 24 часа)
+2. **Неприкосновенная подушка Казны и дивиденд профицита:**
+   - `reserve_floor = GREATEST(5000, 14 * avg_daily_city_spend)` (минимум `$50` + 14-дневный операционный буфер города);
+   - при расчёте дивиденда `surplus = GREATEST(0, treasury_balance - reserve_floor)`; проводка `district_treasury → platform_revenue` никогда не опускает остаток `district_treasury` ниже `reserve_floor`.
+3. **Защита 2% депозитного бонуса (`high_water_mark_deposits` на `users`) и точность 15% (`referral_accruals`):**
+   - `users.high_water_mark_deposits BIGINT NOT NULL DEFAULT 0`: при депозите `D` на `user_vault` база для `2%` бонуса равна `eligible = GREATEST(0, total_net_deposits_after - high_water_mark_deposits)`;
+   - таблица **`referral_accruals(referrer_id, referred_user_id, source_scope, micro_balance BIGINT NOT NULL DEFAULT 0)`** (`1 Buck = 100 micro-Bucks`): при любой налоговой/комиссионной операции с комиссией `F >= 1` прибавляется `15 * F` micro-Bucks, а `payout = LEAST(F, micro_balance / 100)` сразу перечисляется в `referral_payable` внутри той же транзакции, сохраняя `SUM(delta) = 0` и целочисленный `BIGINT`.
 
 ---
 
@@ -110,11 +130,12 @@
 
 ## 5. Задел в таблице `users` под Фазу 5 и стратегия перехода с `test-Bucks`
 
-### Поля антифрода на `users` (добавляются в M1 как default)
+### Поля антифрода и депозитного потолка на `users` (добавляются в M1 как default)
 
 Без гео/KYC-ограничений (`FMC-D-019`), только базовые игровые защитные поля:
 - `withdrawal_frozen BOOLEAN NOT NULL DEFAULT FALSE` (оперативный флаг `Trust & Safety` против взломов/ботоферм);
-- `risk_score SMALLINT NOT NULL DEFAULT 0` (базовый антифрод-индекс).
+- `risk_score SMALLINT NOT NULL DEFAULT 0` (базовый антифрод-индекс);
+- `referred_by UUID NULL REFERENCES users(id)` и `high_water_mark_deposits BIGINT NOT NULL DEFAULT 0` (защита `2%` депозитного бонуса от повторных вводов/выводов).
 
 ### Переход `test-Bucks` (Волны 0–2) → Real `USDT` (Фаза 5)
 

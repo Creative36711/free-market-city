@@ -7,17 +7,18 @@
 Локальный технический эксперимент без реальных денег: поднять воспроизводимый
 `pnpm` монорепозиторий (`web`, `api`, `worker`, `PostgreSQL 16`, `Redis`) и
 доказать на реальной БД целочисленную двойную запись (`Vault`, `Pocket`,
-`business_cashbox`, `escrow_*`, `tax_obligations`), БД-триггеры целостности,
-`idempotency_key + request_hash`, инвариант комиссии `2%/3%` и базовый `dev-auth`
-(Bearer token) вместе с обкаткой процесса на `B0`/`A0`.
+`business_cashbox`, `escrow_*`, `marketing_pool`, `tax_obligations`,
+`fiscal_policies`, `referral_accruals`), БД-триггеры целостности,
+`idempotency_key + request_hash`, целочисленные комиссии и рефералку `FMC-D-023`,
+а также базовый `dev-auth` (Bearer token) вместе с обкаткой процесса на `B0`/`A0`.
 
 ## Контекст и зависимости
 
 - Принятые правила и blueprint-ы:
   - `docs/architecture/TECH-STACK.md` (`FMC-D-005`)
-  - `docs/architecture/LEDGER-BLUEPRINT.md` (`FMC-D-016`, `FMC-D-017`, `FMC-D-019`, `FMC-D-020`)
+  - `docs/architecture/LEDGER-BLUEPRINT.md` (`FMC-D-016`, `FMC-D-017`, `FMC-D-019`, `FMC-D-020`, `FMC-D-023`)
   - `docs/architecture/AUTH-AND-TMA.md` (`FMC-D-008`, `FMC-D-016`, `FMC-D-019`, `FMC-D-020`)
-  - `docs/process/DECISIONS.md` (`FMC-D-001`…`FMC-D-021`)
+  - `docs/process/DECISIONS.md` (`FMC-D-001`…`FMC-D-023`)
 - Нужен независимый reviewer: да (`Economy & Security Auditor` + `Integration & Migration Auditor`,
   семейство `google` для изоляции от `deepseek`/`anthropic`/`openai`).
 
@@ -36,7 +37,7 @@
 | Метка | Наблюдаемый результат | Команда/действие | Negative case |
 |---|---|---|---|
 | c1 | Чистый локальный Docker-контур поднимает PostgreSQL 16 + Redis и прогоняет миграции с нуля (включая `regions(parent_id, tier)`) | `docker compose up -d --wait && pnpm --filter @fmc/db migrate` | Повторный прогон миграций идемпотентен без ошибок и потери данных |
-| c2 | Целочисленный расчёт комиссии `5%` (`2%/3%/referral`) и закон сохранения суммы работают в `packages/domain` | `pnpm --filter @fmc/domain test` | Отрицательные/нулевые суммы и переполнение отклоняются |
+| c2 | Целочисленный расчёт комиссий (`FMC-D-023`: бытовой налог `1–5%`, стакан `1–3%+2%`, вывод `5%`, `2%` net-deposit, `15%` `micro-Bucks` referral, дивиденд сверх `reserve_floor`) и закон сохранения суммы работают в `packages/domain` | `pnpm --filter @fmc/domain test` | Отрицательные/нулевые суммы, переполнение и вывод Казны ниже `reserve_floor` отклоняются |
 | c3 | Двойная запись в PostgreSQL (`append-only`, `SUM(delta)=0`, БД-триггер `cached_balance`, `request_hash`, `reconcile_ledger()`) выдерживает гонку на последние средства и повтор после таймаута | `pnpm --filter @fmc/db test` (concurrent `Promise.all`, replay, `reconcile_ledger()`) | Нехватка баланса (`< 0`), прямой `UPDATE cached_balance`, попытка `UPDATE/DELETE` истории, несбалансированная проводка и конфликт `idempotency_key` с другим payload (`409`) отклоняются с полным rollback |
 | c4 | `apps/api` и `apps/web` поднимают сквозной `dev-auth` (Bearer access/refresh token) + healthcheck с показом `Vault`/`Pocket` | `pnpm --filter @fmc/api test && pnpm --filter @fmc/web build` | В `NODE_ENV=production` запрос `dev-auth` отклонён (`403`/`disabled`) |
 | c5 | Оракул `B0` и шаблонный `apps/worker` проходят статику, healthcheck и `typecheck` | `python3 tools/orchestrator/orchestrator.py --check && pnpm typecheck` | Негативные инварианты в `--self-test` и невалидный контракт/тип завершаются с `rc != 0` |

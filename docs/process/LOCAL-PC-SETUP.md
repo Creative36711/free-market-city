@@ -6,18 +6,24 @@
 
 ---
 
-## 1. Ограничение памяти WSL2 / Docker Desktop (`.wslconfig`)
+## 1. Ограничение памяти WSL2 / Docker Desktop (`.wslconfig` и `settings.json`)
 
-Без явного лимита Docker Desktop (WSL2) со временем забирает 8–10+ ГБ RAM и
-вызывает жёсткий своп на SATA HDD.
+Без явного лимита Docker Desktop со временем забирает 8–10+ ГБ RAM и
+вызывает жёсткий своп на SATA HDD (а на временном ПК с `8 ГБ` ОЗУ может вообще
+не запуститься с ошибкой `Not enough memory to start Docker Desktop`).
+
+- При **8 ГБ RAM** (временная конфигурация): в Docker Desktop `Settings → Resources → Memory`
+  и в `.wslconfig` задайте **`2 GB` (`memoryMiB: 2048`, `cpus: 4`, `swapMiB: 1024`)** —
+  этого достаточно для PostgreSQL 16 + Redis + тестов без перегрузки Windows.
+- При **16 ГБ RAM**: в `.wslconfig` / `Docker\settings.json` можно поднять до **`4–6 GB`**:
 
 Создайте или обновите файл `C:\Users\<ВАШ_ПОЛЬЗОВАТЕЛЬ>\.wslconfig`:
 
 ```ini
 [wsl2]
-memory=6GB
-processors=6
-swap=2GB
+memory=2GB   # на 8 ГБ ОЗУ (на 16 ГБ ОЗУ можно поднять до 6GB)
+processors=4
+swap=1GB
 localhostForwarding=true
 ```
 
