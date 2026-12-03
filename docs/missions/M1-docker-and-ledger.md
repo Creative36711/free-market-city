@@ -75,12 +75,13 @@ external approval (if needed): не требуется (всё локально,
 
 См. машиночитаемый манифест `docs/missions/M1-docker-and-ledger.json` (запуск на данном этапе: ручной/полуавтоматический через `git worktree` + API после сухой репетиции на тестовом репо с `:free`):
 - `B0` (`bootstrap_workspace_engineer`) — репетиция оракула и базовый каркас монорепозитория (`compose.yaml`, `pnpm`, `packages/contracts`, `apps/worker`);
-- `A0` (`integration_migration_auditor`, `google`) — независимая проверка оракула `B0`; **`K1` и `K3` зависят от `A0`** (не стартуют до прохождения `A0`);
-- `K1` (`ledger_economy_engineer`) — `packages/domain` + `packages/db` (`ledger_accounts`, триггеры БД, `tax_obligations`, `users`/`auth_identities`, конкурентные тесты);
+- `A0` (`integration_migration_auditor`, `google`) — независимая проверка оракула `B0`; **`K1a` и `K3` зависят от `A0`** (не стартуют до прохождения `A0`);
+- `K1a` (`ledger_economy_engineer`) — `packages/domain` (целочисленные комиссии `ceil` min-1, коридор ИИ-Мэра, `reserve_floor`, Вариант Б рефералка `2% + 15%` с `micro-Bucks`, инвариантные unit-тесты);
+- `K1b` (`ledger_economy_engineer`) — `packages/db` (`regions`, `users`, `11` типов счетов, триггеры БД, `fiscal_policies`, `referral_accruals`, `referral_bonus_queue`, `tax_obligations`, конкурентные тесты);
 - `K2` (`backend_auth_engineer`) — `apps/api` (`Bearer/refresh` + `dev-auth` + endpoint балансов);
 - `K3` (`pixijs_world_ui_engineer`) — `apps/web` минимальная оболочка входа и отображения `Vault`/`Pocket`;
-- `A1` (`economy_security_auditor`, `google`) — кросс-семейный аудит экономики/безопасности `K1` и `K2`;
-- `A2` (`integration_migration_auditor`, `google`) — финальный сквозной аудит после `A0, K1, K2, K3, A1` и чистый прогон `G2` по `all` (`c1..c5`).
+- `A1` (`economy_security_auditor`, `google`) — кросс-семейный аудит экономики/безопасности `K1a`, `K1b` и `K2`;
+- `A2` (`integration_migration_auditor`, `google`) — финальный сквозной аудит после `A0, K1a, K1b, K2, K3, A1` и чистый прогон `G2` по `all` (`c1..c5`).
 
 ## Финальный оракул
 

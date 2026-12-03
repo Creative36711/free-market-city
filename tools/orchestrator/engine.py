@@ -271,11 +271,17 @@ class OrchestratorEngine:
             encoding="utf-8",
         )
         rep = self.state_dir / f"{mid}-owner-report.md"
+        cost_by_role: dict[str, float] = {}
+        for call in self.client.ledger.calls:
+            rk = str(call.get("role") or "unknown")
+            cost_by_role[rk] = round(cost_by_role.get(rk, 0.0) + float(call.get("cost_usd") or 0.0), 6)
+        role_lines = [f"  - `{rk}`: `${val:.4f}`" for rk, val in sorted(cost_by_role.items())]
         lines = [
             f"# {mid} · {mission.get('title', '')}",
             "",
             f"- **Outcome:** `{status}`",
             f"- **Run OpenRouter cost:** `${self.client.ledger.total_cost_usd:.4f}`",
+            *(role_lines or ["  - `(no calls recorded)`"]),
             f"- **Daily spend (UTC):** `${self.client.ledger.load_daily_spend():.4f}` / `${self.daily_cap_usd:.2f}`",
             f"- **Cached input tokens:** `{self.client.ledger.total_cached_tokens}`",
             f"- **Reworks:** `{state.get('rework_total', 0)}`",
@@ -394,7 +400,9 @@ class OrchestratorEngine:
 
             sys_p, user_p = build_reviewer_rehearsal_fix_prompts(mission, rehearsal_results)
             rev_models, _, _, _ = self._pick_models_for_role("reviewer")
-            res = self.client.invoke(
+            res = self._invoke_with_batch_persist(
+                mission_id=mid,
+                state=state,
                 role="reviewer_b0_fix",
                 role_kind="reviewer",
                 card_id="B0",
@@ -469,7 +477,6 @@ class OrchestratorEngine:
             results.append({"command": cmd, "rc": rc, "output": out[-2500:]})
             if rc != 0:
                 all_ok = False
-                break
         return all_ok, results
 
     def _collect_visual_paths(self, cwd: Path, card: dict[str, Any]) -> list[Path]:
@@ -603,7 +610,13 @@ class OrchestratorEngine:
                         max_tokens=exec_max_out,
                         timeout_sec=exec_timeout,
                     )
-                    payload = extract_json_payload(res.content)
+                    try:
+                        payload = extract_json_payload(res.content)
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        prior_feedback = f"Your previous output was NOT valid JSON ({exc}). Return ONLY one valid JSON object matching the schema."
+                        if inner_step > internal_repairs + feedback_hops + read_hops:
+                            raise
+                        continue
 
                     # Read-only repo inspection hop (up to 2)
                     if payload.get("status") == "need_files" and read_hops < 2:
@@ -890,6 +903,7 @@ class OrchestratorEngine:
             cstate["status"] = "BLOCKED_WAIT_OWNER"
             return STATUS_BLOCKED_WAIT_OWNER, f"Audit card {cid} missing executable oracle commands"
 
+        (self.repo_root / "docs" / "evidence").mkdir(parents=True, exist_ok=True)
         self.wt_mgr.hydrate_js_deps(self.repo_root)
         ok, oracle_results = self._run_card_oracles(self.repo_root, oracle_cmds)
         if not ok:
@@ -1112,11 +1126,17 @@ class OrchestratorEngine:
                 report_path=rep,
             )
 
+        base_sha = str(state.get("mission_base_sha") or "").strip()
+        if base_sha:
+            _, diff_stat = run_cmd(["git", "diff", "--stat", f"{base_sha}..HEAD"], self.repo_root)
+        else:
+            _, diff_stat = run_cmd(["git", "diff", "--stat", "HEAD~1..HEAD"], self.repo_root)
         rev_sys, rev_usr = build_reviewer_final_prompts(
             mission=mission,
             card_outcomes=[{"id": k, **v} for k, v in state["card_outcomes"].items()],
             g2_results=g2_results,
             total_cost_usd=self.client.ledger.total_cost_usd,
+            diff_stat=diff_stat,
         )
         rev_models, _, _, _ = self._pick_models_for_role("reviewer")
         rev_res = self._invoke_with_batch_persist(

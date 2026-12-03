@@ -62,9 +62,9 @@
 | `escrow_order` | `order` | Временная блокировка Bucks под активный лимитный ордер на покупку в биржевом стакане. |
 | `escrow_auction` | `auction` | Временная блокировка ставки на 12-часовом аукционе выкупа (перебитая ставка мгновенно возвращается в `user_pocket`). |
 | `district_treasury` | `region` | Публичная казна квартала/района (`100%` бытового налога `1–5%` за вычетом `15%` реферала, `1–3%` стакана, `70%` престижа, `95%` аукционов выкупа, налог на имущество, штрафы/залоги). Защищена неприкосновенной 14-дневной подушкой `reserve_floor`. |
-| `platform_revenue` | `system` | Чистый доход платформы (`2%` стакана, `30%` престижа, `5%` аукциона выкупа, **`5%` комиссия при выводе средств**, плюс `0–30%` дивиденд профицита Казны сверх `reserve_floor`). Пока `marketing_pool < 20 000 Bucks`, `25%` поступлений сюда автоматически дозаправляют `marketing_pool`. |
-| `referral_payable` | `user` | Начисленная партнёру доля (**Вариант Б, `FMC-D-023`**: `2%` мгновенно с чистого прироста депозитов из `marketing_pool` + `15%` пожизненно от всех городских налогов и комиссий платформы, выплачиваемых игроком). |
-| `marketing_pool` | `system` | Оборотный буфер для мгновенных **`2%` депозитных выплат** партнёрам (`CHECK (cached_balance >= 0)`). Стартово пополняется владельцем (`$50–$100` из `external_custody_liability`) и далее автопополняется на `25%` от выручки `platform_revenue` до цели `20 000 Bucks` (`$200`). |
+| `platform_revenue` | `system` | Чистый доход платформы (`2%` стакана, `30%` престижа, `5%` аукциона выкупа, **`5%` комиссия при выводе средств**, плюс `0–30%` дивиденд профицита Казны сверх `reserve_floor`). Пока `marketing_pool < 20 000 Bucks`, `25%` **прямых рыночных поступлений** (`2%` стакана, `5%` вывода, `30%` престижа, `5%` выкупа; **не** с `surplus_dividend`) автоматически дозаправляют `marketing_pool`. |
+| `referral_payable` | `user` | Начисленная партнёру доля (**Вариант Б, `FMC-D-023`, строго `1` уровень `depth=1`**): `2%` мгновенно с чистого прироста депозитов из `marketing_pool` + `15%` пожизненно от всех городских налогов и комиссий платформы, выплачиваемых игроком. |
+| `marketing_pool` | `system` | Оборотный буфер для мгновенных **`2%` депозитных выплат** партнёрам (`CHECK (cached_balance >= 0)`). Стартово пополняется владельцем (`$50–$100` из `external_custody_liability`) и далее автопополняется на `25%` от прямых сборов `platform_revenue` (без `surplus_dividend`) до цели `20 000 Bucks` (`$200`). При нехватке средств срабатывает `degraded_referral` (остаток в `referral_bonus_queue`). |
 | `subsidy_reserve` | `system` | Недельный резерв дотаций владельца (**строго до `3 400 Bucks/нед`**, пн–вс `UTC`, без месячного буфера — `FMC-D-021`); **пополняется явной проводкой владельца из подтверждённого входящего резерва (`external_custody_liability`)**, никогда не «рисуется» из воздуха. |
 | `external_custody_liability` | `system` | Контр-счёт внешнего резерва (`TON/BEP-20/TRC-20` в Фазе 5+ и `test-faucet` в Волнах 0–2). |
 
@@ -82,9 +82,10 @@
 2. **Неприкосновенная подушка Казны и дивиденд профицита:**
    - `reserve_floor = GREATEST(5000, 14 * avg_daily_city_spend)` (минимум `$50` + 14-дневный операционный буфер города);
    - при расчёте дивиденда `surplus = GREATEST(0, treasury_balance - reserve_floor)`; проводка `district_treasury → platform_revenue` никогда не опускает остаток `district_treasury` ниже `reserve_floor`.
-3. **Защита 2% депозитного бонуса (`high_water_mark_deposits` на `users`) и точность 15% (`referral_accruals`):**
-   - `users.high_water_mark_deposits BIGINT NOT NULL DEFAULT 0`: при депозите `D` на `user_vault` база для `2%` бонуса равна `eligible = GREATEST(0, total_net_deposits_after - high_water_mark_deposits)`;
-   - таблица **`referral_accruals(referrer_id, referred_user_id, source_scope, micro_balance BIGINT NOT NULL DEFAULT 0)`** (`1 Buck = 100 micro-Bucks`): при любой налоговой/комиссионной операции с комиссией `F >= 1` прибавляется `15 * F` micro-Bucks, а `payout = LEAST(F, micro_balance / 100)` сразу перечисляется в `referral_payable` внутри той же транзакции, сохраняя `SUM(delta) = 0` и целочисленный `BIGINT`.
+3. **Округление налогов, защита `2%` бонуса (`degraded_referral`) и точность `15%` (`referral_accruals`, `FMC-D-024`):**
+   - **Правило округления всех ненулевых ставок (`bps > 0`):** строго **`ceil` с минимумом `1 Buck`**: `fee = max(1, (S * bps + 9999) // 10000)` (`S = 20 @ 3% → 1 Buck`, `S = 80 @ 3% → 3 Bucks`, `S = 100 @ 3% → 3 Bucks`);
+   - **`users.high_water_mark_deposits BIGINT NOT NULL DEFAULT 0` + `CHECK (referred_by IS NULL OR referred_by <> id)`:** `1` уровень рефералки (запрет самоприглашения и многоуровневых цепочек); при депозите `D` база `2%` бонуса равна `GREATEST(0, total_net_deposits_after - high_water_mark_deposits)`. При нехватке `marketing_pool` (`degraded_referral`) выплачивается `LEAST(cached_balance, bonus)`, а остаток ставится FIFO в таблицу `referral_bonus_queue` и погашается при следующем пополнении `marketing_pool`;
+   - **виртуальный счётчик `referral_accruals(referrer_id, referred_user_id, source_scope, micro_balance BIGINT NOT NULL DEFAULT 0)`** (`1 Buck = 100 micro-Bucks`): не запирает реальные деньги (100% каждого целого `Buck` уже лежат в `district_treasury` / `platform_revenue`, пока `micro_balance >= 100` не переведёт `LEAST(F, micro_balance / 100)` из текущей комиссии `F` в `referral_payable`); при закрытии/бане реферального аккаунта остаток `< 100 micro-Bucks` обнуляется без зависания средств.
 
 ---
 
@@ -135,7 +136,8 @@
 Без гео/KYC-ограничений (`FMC-D-019`), только базовые игровые защитные поля:
 - `withdrawal_frozen BOOLEAN NOT NULL DEFAULT FALSE` (оперативный флаг `Trust & Safety` против взломов/ботоферм);
 - `risk_score SMALLINT NOT NULL DEFAULT 0` (базовый антифрод-индекс);
-- `referred_by UUID NULL REFERENCES users(id)` и `high_water_mark_deposits BIGINT NOT NULL DEFAULT 0` (защита `2%` депозитного бонуса от повторных вводов/выводов).
+- `referred_by UUID NULL REFERENCES users(id) CHECK (referred_by IS NULL OR referred_by <> id)` и `high_water_mark_deposits BIGINT NOT NULL DEFAULT 0` (защита `2%` депозитного бонуса и запрет самоприглашения);
+- `device_fingerprint_hash TEXT NULL` (ограничение дотационных смен на устройство/личность против мультиаккаунтов).
 
 ### Переход `test-Bucks` (Волны 0–2) → Real `USDT` (Фаза 5)
 

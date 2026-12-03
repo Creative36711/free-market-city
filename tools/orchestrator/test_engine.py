@@ -843,6 +843,7 @@ def test_branch_safety_delete_paths_audit_diff_resume_and_truncation(
                 assert "CLEAN_MARKER = 777" in c["user_prompt"]
                 return {"verdict": "pass", "blocking_findings": []}
             if c["role"] == "reviewer_final":
+                assert "mission_diff_stat" in c["user_prompt"], "Reviewer_final must receive diff_stat!"
                 return {"verdict": "ACCEPTED", "summary_for_owner": "Resumed and accepted."}
             raise AssertionError(f"Unexpected {c['role']}")
 
@@ -852,6 +853,12 @@ def test_branch_safety_delete_paths_audit_diff_resume_and_truncation(
         )
         out2 = e2.run_single_mission(resume_state=saved)
         assert out2.status == STATUS_ACCEPTED_WAIT_OWNER, out2.summary
+
+        # Fail-closed batch check: if catalog fetch fails (_batch_capable_cache empty), should_use_batch MUST be False
+        fail_client = OpenRouterClient(api_key="k", models_cfg=models_cfg)
+        fail_client.fetch_models = lambda: (_ for _ in ()).throw(RuntimeError("network down"))  # type: ignore[method-assign]
+        assert not fail_client.should_use_batch("reviewer", "anthropic/claude-opus-5.5", False, True)
+        assert not fail_client.should_use_batch("auditor", "google/gemini-4-neon", False, True)
 
 
 def main() -> int:
