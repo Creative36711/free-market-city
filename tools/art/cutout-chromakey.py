@@ -186,6 +186,47 @@ def process_with_pillow(input_path, output_path, mode="auto", tol=70, despill=Tr
                         new_g = min(g, max(r, b) + 3)
                         px[x, y] = (r, new_g, b, new_a)
 
+    elif mode == "flood":
+        visited = set()
+        queue = deque()
+
+        for x in range(w):
+            for y in (0, h - 1):
+                r, g, b, a = px[x, y]
+                if key(r, g, b) or a == 0:
+                    queue.append((x, y))
+                    visited.add((x, y))
+        for y in range(h):
+            for x in (0, w - 1):
+                if (x, y) not in visited:
+                    r, g, b, a = px[x, y]
+                    if key(r, g, b) or a == 0:
+                        queue.append((x, y))
+                        visited.add((x, y))
+
+        while queue:
+            cx, cy = queue.popleft()
+            r, g, b, a = px[cx, cy]
+            px[cx, cy] = (r, min(g, max(r, b)), b, 0)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in visited:
+                    nr, ng, nb, na = px[nx, ny]
+                    if key(nr, ng, nb):
+                        visited.add((nx, ny))
+                        queue.append((nx, ny))
+
+        if despill:
+            for y in range(h):
+                for x in range(w):
+                    r, g, b, a = px[x, y]
+                    if a > 0 and semi(r, g, b):
+                        diff = g - max(r, b)
+                        k = min(1.0, (diff - 12) / max(1, tol - 12))
+                        new_a = int(a * max(0.0, 1.0 - k * 0.7))
+                        new_g = min(g, max(r, b) + 3)
+                        px[x, y] = (r, new_g, b, new_a)
+
     elif mode == "points" and points_list:
         visited = set()
         queue = deque(points_list)
@@ -250,8 +291,6 @@ def heal_with_pillow(input_path, output_path, tol=70, allow_cyan=False):
             if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in outside and px[nx, ny][3] < 20:
                 outside.add((nx, ny))
                 queue.append((nx, ny))
-
-    tapered = set()
 
     def near_outside(x, y):
         # кольцо в 2 пикселя вокруг внешнего фона не лечим: там антиалиас кромки

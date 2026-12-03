@@ -10,7 +10,9 @@
 ### Схема таблиц (для проектирования в M1 / M6)
 
 - **`users` (`account_id UUID PRIMARY KEY`)** — игровая сущность персонажа,
-  настройки языка (`en`/`ru`), статус и привязка к `Vault`/`Pocket`-счетам.
+  настройки языка (`en`/`ru`), статус, привязка к `Vault`/`Pocket`-счетам и
+  подготовленные поля комплаенса (`country_code`, `kyc_tier`,
+  `withdrawal_frozen`, `risk_score` по `docs/architecture/LEDGER-BLUEPRINT.md`).
 - **`auth_identities`** — независимые способы входа на один `account_id`:
   - `provider = 'telegram'` (`provider_uid = telegram_user_id`, уникальный индекс);
   - `provider = 'ton_wallet'` (в Фазе 5+ через TON Proof);
@@ -24,8 +26,13 @@
      `auth_date` (`≤ 300 сек`) и пишет `hash` в Redis-ключ с TTL `300 сек` для
      защиты от повторного воспроизведения (`anti-replay`).
    - По `telegram_user_id` находится или создаётся `account_id`, выдаётся
-     короткоживущая `HttpOnly; Secure; SameSite=Lax` cookie-сессия + CSRF/bearer-токен
-     для WebSocket.
+     короткоживущий **Bearer `access_token`** (`15 мин`, хранится только в
+     памяти JS-клиента) и **`refresh_token`** (в `sessionStorage` / TMA storage;
+     для Web-клиентов дополнительно допускается `HttpOnly; Secure; SameSite=Lax`
+     cookie с CSRF-проверкой). Отказ от ставки исключительно на cookies внутри
+     Telegram Mini App исключает сбои WebView на iOS/Desktop при редиректах.
+   - Авторизация WebSocket/SSE передаёт Bearer-токен (либо короткоживущий
+     WS-ticket по `POST /auth/ws-ticket`), без зависимости от third-party cookies.
 2. **Вход с ПК в тот же профиль:**
    - **Основной способ:** Telegram Login Widget в `apps/web` (привязан к тому же
      боту → совпадает `telegram_user_id` → тот же `account_id`).
