@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "calibrated_at": "2026-12-02",
+  "note": "Adaptive model matrix (FMC-D-003, FMC-D-007). Update slugs here without changing process docs.",
+  "dev_tiers": {
+    "cheap": {
+      "primary": "deepseek/deepseek-v4.1-flash-1017",
+      "fallback": "anthropic/claude-haiku-5.5",
+      "family": "deepseek",
+      "prompt_cache": true,
+      "max_context_tokens": 128000,
+      "target_share": "~33% routine/scaffolding/unit tasks"
+    },
+    "standard": {
+      "primary": "openai/gpt-6.2-sol",
+      "reasoning": "medium",
+      "fallback": "anthropic/claude-sonnet-5.5",
+      "family": "openai",
+      "prompt_cache": true,
+      "max_context_tokens": 260000,
+      "note": "Keep <=272K to avoid long-context pricing cliff"
+    },
+    "critical": {
+      "primary": "anthropic/claude-opus-5.5",
+      "fallback": "openai/gpt-6.2-sol-high",
+      "family": "anthropic",
+      "prompt_cache": true,
+      "max_context_tokens": 200000,
+      "target_share": "<=15% tasks (ledger, auth, migrations, crypto)"
+    },
+    "planner": {
+      "primary": "openai/gpt-6.1-terra",
+      "fallback": "openai/gpt-6.2-sol",
+      "family": "openai",
+      "prompt_cache": true
+    },
+    "audit_cross_family": {
+      "when_executor_family_in_openai_or_deepseek": {
+        "primary": "anthropic/claude-sonnet-5.5",
+        "fallback": "google/gemini-4-neon",
+        "family": "anthropic",
+        "prefer_batch_50pct": true
+      },
+      "when_executor_family_in_anthropic": {
+        "primary": "google/gemini-4-neon",
+        "fallback": "openai/gpt-6.2-sol",
+        "family": "google",
+        "prefer_batch_50pct": true
+      }
+    },
+    "acceptance": {
+      "primary": "anthropic/claude-opus-5.5",
+      "fallback": "openai/gpt-6.2-sol-high",
+      "family": "anthropic",
+      "prefer_batch_50pct": true
+    },
+    "art_gen": {
+      "primary": "google/gemini-nano-banana-2.1",
+      "prefer_batch_50pct": true,
+      "note": "Use only after local Blender 5.3 CUDA pass on GTX 1050 Ti"
+    }
+  },
+  "risk_path_triggers": [
+    {
+      "pattern": "packages/domain/",
+      "min_tier": "critical",
+      "required_gate": "G2",
+      "auditor": "Economy & Security Auditor"
+    },
+    {
+      "pattern": "packages/db/",
+      "min_tier": "critical",
+      "required_gate": "G2",
+      "auditor": "Integration & Migration Auditor"
+    },
+    {
+      "pattern": "auth",
+      "min_tier": "critical",
+      "required_gate": "G2",
+      "auditor": "Economy & Security Auditor"
+    },
+    {
+      "pattern": "crypto",
+      "min_tier": "critical",
+      "required_gate": "G2",
+      "auditor": "Economy & Security Auditor"
+    },
+    {
+      "pattern": "migrations",
+      "min_tier": "critical",
+      "required_gate": "G2",
+      "auditor": "Integration & Migration Auditor"
+    }
+  ],
+  "game_runtime": {
+    "chat_translation_groq": {
+      "primary": "openai/gpt-oss-20b",
+      "quality_upgrade": "openai/gpt-oss-120b",
+      "canonical_pivot": "en",
+      "redis_cache": true
+    },
+    "ai_worker_openrouter": {
+      "primary": "deepseek/deepseek-v4.1-flash-1017",
+      "fallback": "openai/gpt-6-luna",
+      "test_free_tier": "google/gemma-4-26b-a4b:free",
+      "test_free_tier_limits": "20 RPM; 50 RPD -> 1000 RPD after $10 all-time credits",
+      "tick_minutes": 15,
+      "deterministic_fallback_on_error_or_cap": true
+    },
+    "budget_guardrails_usd": {
+      "dev_daily_cap": 3.0,
+      "game_daily_cap": 1.0
+    }
+  }
+}
