@@ -119,7 +119,11 @@ class WorktreeManager:
         dirty = [
             line
             for line in st.splitlines()
-            if line.strip() and not line[3:].strip().startswith(".artifacts/")
+            if line.strip()
+            and not any(
+                skip in line[3:].replace("\\", "/").strip()
+                for skip in (".artifacts/", "__pycache__/", ".pyc", "node_modules/")
+            )
         ]
         if dirty:
             raise RuntimeError(
@@ -222,14 +226,31 @@ class WorktreeManager:
             written.append(rel)
         return written
 
+    @staticmethod
+    def _stage_clean(wt_path: Path) -> tuple[int, str]:
+        return run_cmd(
+            [
+                "git",
+                "add",
+                "-A",
+                "--",
+                ".",
+                ":!*__pycache__*",
+                ":!*.pyc",
+                ":!.artifacts",
+                ":!*node_modules*",
+            ],
+            wt_path,
+        )
+
     def commit_wip(self, wt: WorktreeHandle, label: str) -> None:
-        run_cmd(["git", "add", "-A"], wt.path)
-        _, st = run_cmd(["git", "status", "--porcelain"], wt.path)
-        if st.strip():
+        self._stage_clean(wt.path)
+        _, staged = run_cmd(["git", "diff", "--cached", "--name-only"], wt.path)
+        if staged.strip():
             run_cmd(["git", "commit", "-m", label], wt.path)
 
     def diff_and_status(self, wt: WorktreeHandle) -> tuple[str, str]:
-        run_cmd(["git", "add", "-A"], wt.path)
+        self._stage_clean(wt.path)
         _, st = run_cmd(["git", "status", "--short"], wt.path)
         _, diff = run_cmd(["git", "diff", wt.base_sha, "--cached"], wt.path)
         if not diff.strip():
@@ -237,11 +258,11 @@ class WorktreeManager:
         return st, diff
 
     def commit_and_merge(self, wt: WorktreeHandle, message: str) -> str:
-        rc, out = run_cmd(["git", "add", "-A"], wt.path)
+        rc, out = self._stage_clean(wt.path)
         if rc != 0:
             raise RuntimeError(f"git add failed: {out}")
-        _, st = run_cmd(["git", "status", "--porcelain"], wt.path)
-        if st.strip():
+        _, staged = run_cmd(["git", "diff", "--cached", "--name-only"], wt.path)
+        if staged.strip():
             rc, out = run_cmd(["git", "commit", "-m", message], wt.path)
             if rc != 0:
                 raise RuntimeError(f"git commit failed: {out}")
