@@ -5,7 +5,7 @@
   "criterion_version": 2,
   "criteria": {
     "c1": "Docker Compose (PostgreSQL 16 + Redis) + idempotent DB migrations + regions(parent_id, tier)",
-    "c2": "Pure integer 5% (2%/3%/referral) math & conservation invariant in packages/domain",
+    "c2": "Pure integer fee/treasury-surplus/referral math (FMC-D-023) & conservation invariant in packages/domain",
     "c3": "ACID double-entry ledger (append-only, SUM(delta)=0 DEFERRABLE trigger, DB cached_balance trigger, request_hash conflict 409, reconcile_ledger, concurrency tests)",
     "c4": "apps/api Bearer dev-auth + apps/web shell showing Vault/Pocket",
     "c5": "B0 oracle rehearsal, worker stub healthcheck, and orchestrator/typecheck pass"
@@ -119,7 +119,7 @@
         "pnpm --filter @fmc/db test"
       ],
       "negative_case": "Negative balance (<0), UPDATE/DELETE on ledger_entries/ledger_postings, unbalanced SUM(delta)!=0 posting, direct UPDATE cached_balance outside posting trigger, or idempotency_key reuse with different request_hash (409) must fail with full rollback",
-      "prompt": "Implement pure integer 5% fee math (2% treasury / 3% admin / 50% referral of admin) in packages/domain (zero HTTP/DB/UI imports) + PostgreSQL migrations & repository in packages/db: regions(id, slug, name, parent_id, tier, center_x, center_y, created_at) with downtown-01 seed, users(withdrawal_frozen, risk_score), auth_identities, ledger_accounts (all 10 account types, CHECK cached_balance >= 0), ledger_entries (idempotency_key UNIQUE, request_hash), ledger_postings, tax_obligations, append-only triggers, DEFERRABLE SUM(delta)=0 trigger, DB AFTER INSERT trigger updating cached_balance (with direct-UPDATE guard), reconcile_ledger(), plus concurrency & negative tests.",
+      "prompt": "Implement pure integer fee, Treasury surplus dividend (reserve_floor guard), and Variant B referral math (1-5% domestic tax 100% in city, 1-3% orderbook treasury + 2% platform, 5% withdraw, 2% net-deposit bonus from marketing_pool, 15% micro-Bucks RevShare accumulator) in packages/domain (zero HTTP/DB/UI imports) + PostgreSQL migrations & repository in packages/db: regions(id, slug, name, parent_id, tier, center_x, center_y, created_at) with downtown-01 seed, users(withdrawal_frozen, risk_score, referred_by, high_water_mark_deposits), auth_identities, ledger_accounts (all 11 account types incl. marketing_pool, CHECK cached_balance >= 0), ledger_entries (idempotency_key UNIQUE, request_hash), ledger_postings, tax_obligations, fiscal_policies (CHECK bounds), referral_accruals, append-only triggers, DEFERRABLE SUM(delta)=0 trigger, DB AFTER INSERT trigger updating cached_balance (with direct-UPDATE guard), reconcile_ledger(), plus concurrency & negative tests.",
       "status": "Queued"
     },
     {

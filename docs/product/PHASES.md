@@ -31,9 +31,9 @@
 - гибридная локализация `en` + `ru` на MVP (`FMC-D-004`);
 - стек `pnpm` TS-монорепо: `React + Vite + PixiJS v8` + `Fastify` + `worker` +
   `PostgreSQL 16` + `Redis` (`FMC-D-005`, `docs/architecture/TECH-STACK.md`);
-- целочисленная математика `5%` (`2%/3%`), чисто недельный потолок субсидий
-  `3 400 Bucks/нед` (`FMC-D-006`, уточнено `FMC-D-021`), коридор `±20%` и
-  двухполосный вывод;
+- целочисленная математика комиссий, безутечный городской цикл, коридор ИИ-Мэра,
+  дивиденд Казны и рефералка Вариант Б (`FMC-D-006`, уточнено `FMC-D-021`, `FMC-D-023`),
+  чисто недельный потолок субсидий `3 400 Bucks/нед`, коридор `±20%` и двухполосный вывод;
 - 6-уровневая модель масштабирования `Block → District → City → State → Country →
   Continent/Planet` (`docs/product/SCALING-WORLD.md`);
 - базовые правила мира (`FMC-D-007`, `docs/product/GAME-RULES-BASELINE.md`):
@@ -88,8 +88,8 @@
   `user_pocket`, `business_cashbox`, `escrow_*`, `tax_obligations`
   (`docs/architecture/LEDGER-BLUEPRINT.md`), PostgreSQL-триггеры двойной
   записи (`append-only`, `SUM(delta)=0`, `reconcile_ledger()`), конфликт
-  `409 idempotency_key_conflict`, конкурентные тесты `2%/3%` (`FMC-D-006`),
-  Bearer `dev-auth`. Проект контракта в статусе `Draft`:
+  `409 idempotency_key_conflict`, конкурентные тесты целочисленной комиссии и
+  реферальных отчислений (`FMC-D-006`, `FMC-D-023`), Bearer `dev-auth`. Проект контракта в статусе `Draft`:
   `docs/missions/M1-docker-and-ledger.md`.
 - **M2 · Минимальный Downtown Block (PixiJS) + смена в Diner:** перед стартом
   фиксируется протокол `WS/SSE` (presence и валидация пути); изометрическая
