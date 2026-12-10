@@ -23,10 +23,19 @@ from engine import (  # noqa: E402
 from openrouter import (  # noqa: E402
     BatchAcceptedExecutionError,
     BatchSubmitRejectedError,
+    InsufficientBalanceError,
     LLMResult,
     OpenRouterClient,
+    apply_provider_env_overrides,
+    provider_supports_mode,
+    resolve_provider_runtime,
 )
-from orchestrator import load_active_phases, load_json, validate_mission  # noqa: E402
+from orchestrator import (  # noqa: E402
+    load_active_phases,
+    load_json,
+    validate_mission,
+    validate_models_config,
+)
 from prompts import build_reviewer_plan_prompts  # noqa: E402
 
 
@@ -71,6 +80,9 @@ class MockClient(OpenRouterClient):
         super().__init__(api_key="mock-key", models_cfg=models_cfg)
         self.handler = handler
         self.calls: list[dict[str, Any]] = []
+        # The mock simulates a provider WITH a wired Batch API, independent of models.json provider
+        # flags (FMC-D-028 gate is covered by test_provider_switch_contract_and_402_block).
+        self.provider_batch_supported = True
         self._batch_capable_cache = {
             "anthropic/claude-opus-5.5",
             "anthropic/claude-sonnet-5.5",
@@ -614,6 +626,9 @@ def test_audit_cross_family_and_need_files_and_daily_cap(
 def test_claude_temperature_omitted_and_zero_double_spend_batch(models_cfg: dict[str, Any]) -> None:
     """Verify Anthropic payloads omit temperature and BatchAcceptedExecutionError does NOT double-spend sync."""
     client = OpenRouterClient(api_key="test-key", models_cfg=models_cfg)
+    # Simulate a provider WITH a wired Batch API: models.json declares NanoGPT (batch fail-closed),
+    # the FMC-D-028 gate itself is asserted in test_provider_switch_contract_and_402_block.
+    client.provider_batch_supported = True
     assert not client._supports_temperature("anthropic/claude-opus-5.5")
     assert not client._supports_temperature("anthropic/claude-sonnet-5.5")
     assert client._supports_temperature("openai/gpt-6-luna")
@@ -991,6 +1006,7 @@ def test_audit_hardening_d1_d2_d6_d7_d9(models_cfg: dict[str, Any], roles_cfg: d
         {"id": "google/gemini-4-neon", "pricing": {"prompt": "3e-6", "completion": "1.5e-5"}, "context_length": 1048576},
         {"id": "google/gemini-4-neon:batch", "pricing": {"prompt": "1.5e-6", "completion": "7.5e-6"}, "context_length": 1048576},
         {"id": "google/gemini-4-hydrogen", "pricing": {"prompt": "1.5e-6", "completion": "7.5e-6"}, "context_length": 1048576},
+        {"id": "google/gemini-4-carbon", "pricing": {"prompt": "4e-6", "completion": "2e-5"}, "context_length": 1048576},
         {"id": "anthropic/claude-sonnet-5.5:batch", "pricing": {"prompt": "1e-6", "completion": "5e-6"}, "context_length": 1000000},
         {"id": "anthropic/claude-opus-5.5:batch", "pricing": {"prompt": "2e-6", "completion": "1e-5"}, "context_length": 1000000},
         {"id": "openai/gpt-6.2-astra", "pricing": {"prompt": "8e-6", "completion": "4e-5"}, "context_length": 1050000},
@@ -1116,6 +1132,117 @@ def test_phase_exit_gates_declared_persisted_and_validated(
         assert len(log2.splitlines()) == before, "identical re-persist must not create a commit"
 
 
+
+def test_provider_switch_contract_and_402_block(
+    models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
+) -> None:
+    """FMC-D-028: provider block drives base_url/key env, batch fails closed, and HTTP 402 blocks."""
+    # Ratified auditor: Fable primary + cross-family Carbon (High) fallback
+    pa = models_cfg["dev_tiers"]["phase_auditor"]
+    assert pa["primary"] == "anthropic/claude-fable-5.2"
+    assert pa["fallback"] == "google/gemini-4-carbon"
+    assert pa["fallback_reasoning"] == "high"
+
+    # 1. Provider runtime resolution (defaults keep OpenRouter working with an older models.json)
+    assert resolve_provider_runtime({}) == (
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY",
+    )
+    name, base_url, key_env = resolve_provider_runtime(models_cfg)
+    assert (name, base_url, key_env) == (
+        "nanogpt",
+        "https://api.nano-gpt.com/api/v1",
+        "NANO_GPT_API_KEY",
+    ), (name, base_url, key_env)
+    assert provider_supports_mode(models_cfg, "sync-free") is False
+    assert provider_supports_mode(models_cfg, "production") is True
+    assert provider_supports_mode({}, "sync-free") is True
+    assert validate_models_config(models_cfg) == []
+
+    for broken in (
+        {**models_cfg, "provider": {"name": "nanogpt", "base_url": "https://api.nano-gpt.com/api/v1"}},
+        {**models_cfg, "provider": {"name": "x", "base_url": "http://insecure.example/v1", "api_key_env": "K"}},
+        {**models_cfg, "provider": {"name": "x", "base_url": "https://a.example/v1", "api_key_env": "K",
+                                    "batch_supported": "yes"}},
+    ):
+        assert validate_models_config(broken), f"provider block must be validated: {broken['provider']}"
+
+    # 1b. One-run env override: LLM_PROVIDER/LLM_BASE_URL rebuild the effective provider block
+    eff, eff_name, eff_base, eff_key = apply_provider_env_overrides(
+        models_cfg,
+        {"LLM_PROVIDER": "openrouter", "LLM_BASE_URL": "https://openrouter.ai/api/v1", "LLM_API_KEY": "x"},
+    )
+    assert (eff_name, eff_base, eff_key) == ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY")
+    assert eff["provider"]["batch_supported"] is True, "OpenRouter override re-enables its native batch"
+    assert models_cfg["provider"]["name"] == "nanogpt", "override must not mutate the loaded config"
+    assert provider_supports_mode(eff, "sync-free") is True
+
+    # 2. Client honors the provider block; batch is fail-closed on a provider without wired batch
+    client = OpenRouterClient(api_key="k", models_cfg=models_cfg, base_url=base_url, api_key_env=key_env)
+    assert client.base_url == base_url and client.provider_name == "nanogpt"
+    assert client.provider_batch_supported is False
+    assert client.should_use_batch("auditor", "google/gemini-4-carbon", False, True) is False
+
+    or_cfg = copy.deepcopy(models_cfg)
+    del or_cfg["provider"]
+    or_client = OpenRouterClient(api_key="k", models_cfg=or_cfg)
+    or_client._batch_capable_cache = {"google/gemini-4-carbon", "anthropic/claude-fable-5.2"}
+    assert or_client.provider_batch_supported is True
+    assert or_client.should_use_batch("auditor", "google/gemini-4-carbon", False, True) is True
+
+    # 3. Exhausted balance must stop the mission as BLOCKED_WAIT_OWNER instead of retrying attempts
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+
+        def handler(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "reviewer_plan":
+                return {
+                    "mission": {
+                        "id": "M-402",
+                        "title": "Balance exhaustion stop",
+                        "status": "Ready",
+                        "criteria": {"c1": "math works"},
+                        "rehearsal_checks": [
+                            {
+                                "id": "R1",
+                                "criterion": "c1",
+                                "command": "python3 --version",
+                                "mode": "ready-now",
+                            }
+                        ],
+                        "final_oracle": ["python3 -m unittest discover -s packages/contracts"],
+                        "cards": [
+                            {
+                                "id": "K1",
+                                "kind": "executor",
+                                "role": "bootstrap_workspace_engineer",
+                                "tier": "cheap",
+                                "covers": ["c1"],
+                                "depends_on": [],
+                                "allowed_paths": ["packages/contracts/**"],
+                                "oracle": ["python3 -m unittest discover -s packages/contracts"],
+                                "negative_case": "Broken add() fails test_math_ok",
+                                "prompt": "Create math + test",
+                                "status": "Queued",
+                            }
+                        ],
+                    }
+                }
+            if c["role"] == "executor":
+                raise InsufficientBalanceError("nanogpt HTTP 402 (insufficient balance): no credit")
+            raise AssertionError(f"Unexpected role {c['role']}")
+
+        client402 = MockClient(models_cfg, handler)
+        eng = OrchestratorEngine(
+            repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client402, mode="production"
+        )
+        out = eng.run_single_mission(completed_missions=[])
+        assert out.status == STATUS_BLOCKED_WAIT_OWNER, out.summary
+        assert "HTTP 402" in out.summary and "balance exhausted" in out.summary, out.summary
+        assert sum(1 for c in client402.calls if c["role"] == "executor") == 1, "402 must not burn attempts"
+
+
 def main() -> int:
     models_cfg = load_json(ORCH_DIR / "models.json")
     roles_cfg = load_json(ORCH_DIR / "roles.json")
@@ -1132,13 +1259,15 @@ def main() -> int:
     test_branch_safety_delete_paths_audit_diff_resume_and_truncation(models_cfg, roles_cfg)
     test_audit_hardening_d1_d2_d6_d7_d9(models_cfg, roles_cfg)
     test_phase_exit_gates_declared_persisted_and_validated(models_cfg, roles_cfg)
+    test_provider_switch_contract_and_402_block(models_cfg, roles_cfg)
     print(
-        "test_engine: PASS (13/13 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "test_engine: PASS (14/14 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
         "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
         "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
         "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor, "
         "protected main safety + delete_paths + A1 real diff + --no-batch + --resume + length truncation + "
-        "D-1/D-2/D-6/D-7/D-9, FMC-D-027 phase exit gates persist)"
+        "D-1/D-2/D-6/D-7/D-9, FMC-D-027 phase exit gates persist, FMC-D-028 provider switch + "
+        "HTTP 402 stop)"
     )
     return 0
 

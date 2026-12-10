@@ -22,7 +22,7 @@ ORCH_DIR = Path(__file__).resolve().parent
 if str(ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(ORCH_DIR))
 
-from openrouter import OpenRouterClient, extract_json_payload  # noqa: E402
+from openrouter import InsufficientBalanceError, OpenRouterClient, extract_json_payload  # noqa: E402
 from orchestrator import (  # noqa: E402
     load_active_phases,
     render_html_board,
@@ -993,6 +993,17 @@ class OrchestratorEngine:
                         return STATUS_BLOCKED_WAIT_OWNER, ans_text
                     if ans_text:
                         prior_feedback = f"Reviewer guidance for attempt 3: {ans_text}"
+
+            except InsufficientBalanceError as exc:
+                # FMC-D-028: out of provider credit is an Owner decision, not an attempt failure
+                self.wt_mgr.remove_path(wt.path, wt.branch)
+                self.wt_mgr.cleanup_card_branches(cid, max_attempts)
+                cstate["status"] = "BLOCKED_WAIT_OWNER"
+                return (
+                    STATUS_BLOCKED_WAIT_OWNER,
+                    f"[{cid}] provider balance exhausted (HTTP 402): {exc}; "
+                    f"top up or lower the plan, do not downgrade the model",
+                )
 
             except Exception as exc:
                 self.wt_mgr.remove_path(wt.path, wt.branch)

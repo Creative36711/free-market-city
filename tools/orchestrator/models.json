@@ -1,7 +1,25 @@
 {
-  "schema_version": 2,
-  "calibrated_at": "2026-12-03",
-  "note": "Calibrated against live OpenRouter /api/v1/models (468 models, 90 :batch endpoints). Update slugs and USD/1M estimates here without changing process docs.",
+  "schema_version": 3,
+  "calibrated_at": "2026-12-10",
+  "note": "FMC-D-028: provider is NanoGPT (list price, no markup, OpenAI-compatible sync path). Slugs still use OpenRouter-style ids and MUST be re-verified against the live catalog after the provider switch (`--verify-models`). Prices are USD per 1M tokens; update here without changing process docs.",
+  "provider": {
+    "name": "nanogpt",
+    "base_url": "https://api.nano-gpt.com/api/v1",
+    "api_key_env": "NANO_GPT_API_KEY",
+    "sync_openai_compatible": true,
+    "batch_supported": false,
+    "batch_note": "NanoGPT Batch API (JSONL, 24h window, -50% on GPT/Claude/Gemini) uses a different envelope than OpenRouter /batches; not wired yet -> batch is fail-closed to sync until the adapter mission lands.",
+    "free_tier_supported": false,
+    "model_id_style": "provider catalog ids (no ':batch' / ':free' suffixes) -> verify before use",
+    "insufficient_balance_http": 402,
+    "daily_key_caps": true,
+    "previous": {
+      "name": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "switch_back": "set provider.{name,base_url,api_key_env,batch_supported} back; no code change (FMC-D-028)"
+    }
+  },
   "dev_tiers": {
     "cheap": {
       "primary": "openai/gpt-6-luna",
@@ -56,14 +74,17 @@
       "note": "Replaces Warden & Coordinator/Planner: owns 1-mission planning, card slicing, B0 oracle rehearsal review, agent feedback resolution, and final acceptance. Sync + Prompt Cache avoids multi-hour sequential batch stalls (D-3)"
     },
     "phase_auditor": {
-      "note": "External phase-end auditor (FMC-D-027): strongest available model in fresh context, :batch -50%; invoked ONLY at phase closure, max 2 rounds per phase (round 2 verifies the frozen S1 list only). Same family as Reviewer (anthropic) is an accepted trade-off: the charter is objective (exit gates / invariants / regression) and independence comes from fresh context + zero participation in the phase's missions; fallback is cross-family.",
+      "note": "External phase-end auditor (FMC-D-027): strongest available model in fresh context, :batch -50%; invoked ONLY at phase closure, max 2 rounds per phase (round 2 verifies the frozen S1 list only). FMC-D-028: fallback is now cross-family google/gemini-4-carbon (High) - the owner ratified Fable as primary after the AA-Pareto debate (Fable +9.2% AA index vs Carbon High at ~x5.3 AA cost; our batch+effort/cache delta is ~$1-3 per phase), so the Pareto loser is only a fallback, never a co-primary. Independence comes from fresh context + zero participation in the phase's missions; cross-family fallback removes the shared-family blind spot.",
       "primary": "anthropic/claude-fable-5.2",
-      "fallback": "openai/gpt-6.2-astra",
+      "fallback": "google/gemini-4-carbon",
+      "fallback_reasoning": "high",
       "family": "anthropic",
       "prefer_batch_50pct": true,
-      "max_context_tokens": 200000,
+      "max_context_tokens": 1000000,
       "est_batch_input_per_1m_usd": 4.0,
       "est_batch_output_per_1m_usd": 20.0,
+      "est_fallback_input_per_1m_usd": 2.0,
+      "est_fallback_output_per_1m_usd": 10.0,
       "max_invocations_per_phase": 2
     },
     "audit_cross_family": {
@@ -245,9 +266,11 @@
       "redis_cache": true
     },
     "ai_worker_openrouter": {
+      "provider_note": "FMC-D-028: NanoGPT has no ':free' API tier - 'test_free_tier' is an OpenRouter-only artifact and MUST NOT be used on NanoGPT (the batch/free slugs will 404). Replace the live dry-run with deterministic local mocks (test_engine.py) or a capped smoke run.",
       "primary": "deepseek/deepseek-v4.1-flash-1017",
       "fallback": "openai/gpt-6-luna",
       "test_free_tier": "google/gemma-4-26b-a4b:free",
+      "test_free_tier_provider": "openrouter",
       "test_free_tier_limits": "20 RPM; 50 RPD -> 1000 RPD after $10 all-time credits",
       "tick_minutes": 15,
       "deterministic_fallback_on_error_or_cap": true
@@ -255,7 +278,11 @@
     "budget_guardrails_usd": {
       "dev_phase_cap": 15.0,
       "dev_daily_cap": 5.0,
-      "game_daily_cap": 1.0
+      "game_daily_cap": 1.0,
+      "owner_topup_usd": 10.0,
+      "smoke_cap_usd": 0.5,
+      "weekly_key_cap_usd": 5.0,
+      "note": "FMC-D-028: owner balance is $10 (mode 'b' = live smoke on the real HTTP path). The phase cap stays a nominal telemetry ceiling; the binding limits are the $10 balance, a $0.5 smoke cap and the server-side daily cap set on the NanoGPT key. HTTP 402 -> BLOCKED_WAIT_OWNER, never a silent downgrade."
     }
   }
 }
