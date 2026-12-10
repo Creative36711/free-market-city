@@ -383,6 +383,7 @@ def summarize_skills_inbox(repo_root: Path) -> list[dict[str, Any]]:
     return rows
 
 
+REHEARSAL_CHECK_BUDGET = 5
 SKILL_MAX_ACTIVE = 15
 SKILL_REQUIRED_FIELDS = ("name", "version", "verified_at", "verify")
 SKILL_STALE_DAYS = 90
@@ -498,6 +499,14 @@ def validate_mission(
     if must_be_executable:
         if not isinstance(rehearsal, list) or not rehearsal:
             errors.append("mission missing non-empty 'rehearsal_checks'")
+    # FMC-D-030: B0 is free, but every 'ready-now' check runs a real command and every
+    # blocked check costs a Reviewer fix loop. Cap the list instead of capping B0 itself.
+    if isinstance(rehearsal, list) and len(rehearsal) > REHEARSAL_CHECK_BUDGET:
+        errors.append(
+            f"mission declares {len(rehearsal)} rehearsal_checks > budget {REHEARSAL_CHECK_BUDGET} "
+            f"(FMC-D-030: keep only the checks you actually doubt; use mode 'future-card-ready' "
+            f"when only tool presence is in question)"
+        )
 
     # FMC-D-027: phase exit gates (shape-checked whenever present; required at phase start)
     phase_block = mission.get("phase")
@@ -976,6 +985,19 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
     assert any("duplicate phase gate id 'G1'" in e for e in ph_errs4), ph_errs4
     assert any("phase gate 'G1' unsafe command" in e for e in ph_errs4), ph_errs4
 
+    # FMC-D-030: rehearsal budget is enforced (B0 stays, fix loops get capped)
+    budget_m = json.loads(json.dumps(sample_ok))
+    budget_m["rehearsal_checks"] = [
+        {"id": f"R{i}", "criterion": "c1", "command": "python3 --version", "mode": "future-card-ready"}
+        for i in range(1, REHEARSAL_CHECK_BUDGET + 2)
+    ]
+    budget_errs, _ = validate_mission(budget_m, models_cfg, roles_cfg, enforce_executable_contract=True)
+    assert any("rehearsal_checks > budget" in e for e in budget_errs), budget_errs
+    ok_m = json.loads(json.dumps(sample_ok))
+    ok_m["rehearsal_checks"] = budget_m["rehearsal_checks"][:REHEARSAL_CHECK_BUDGET]
+    ok_errs, _ = validate_mission(ok_m, models_cfg, roles_cfg, enforce_executable_contract=True)
+    assert not any("rehearsal_checks > budget" in e for e in ok_errs), ok_errs
+
     # FMC-D-029: visuals need refs or explicit placeholder; skills catalog is enforced
     vis_base = {
         "id": "M-VIS-SELFTEST",
@@ -1018,7 +1040,7 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
     print(
         "self-test: PASS (roles/globs, concurrency cap, Draft status, cross-family audit/arbiter, escalation cap=3, "
         "overlap, 'all', D-1 command allowlist, FMC-D-027 phase exit gates, "
-        "FMC-D-029 visual refs + skills catalog)"
+        "FMC-D-029 visual refs + skills catalog, FMC-D-030 rehearsal budget)"
     )
     return 0
 
