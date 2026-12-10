@@ -104,6 +104,8 @@ def build_reviewer_plan_prompts(
     completed_missions: list[str],
     roles_cfg: dict[str, Any] | None = None,
     validation_feedback: str = "",
+    active_phases: list[dict[str, Any]] | None = None,
+    backlog_md: str = "",
 ) -> tuple[str, str]:
     arch_context = read_context_files(
         repo_root,
@@ -148,6 +150,17 @@ def build_reviewer_plan_prompts(
         "(<= 5-8 files / ~400 LOC per card) so single-turn JSON generation never hits output limits. "
         "Every card MUST use a valid role from roles.json, stay within its allowed_write_globs, and declare non-empty "
         "prompt, oracle, and negative_case. NEVER name any card 'B0' (use 'K0', 'K1a', ...; B0 is the engine rehearsal).\n"
+        "PHASE EXIT GATES (FMC-D-027): if the user payload has an EMPTY `active_phases` list, OR you deliberately start a "
+        "NEW phase (restructuring the roadmap is your right), include a `phase` object inside the mission JSON with exit "
+        "gates for the WHOLE phase (not just this mission): "
+        '{"id": "P1", "title": "...", "gates_version": 1, "gates": [{"id": "G1", "description": "binary observable '
+        'outcome", "commands": ["safe cmd", ...]}, ...]}. Gates are a small set (<=7), binary and evidence-based; gate '
+        "`commands` must obey the COMMAND ALLOWLIST (empty list = evidence-only gate). If you CONTINUE the active phase, "
+        "OMIT the `phase` object. Never weaken gates to make closure easier; a gates_version bump happens only with an "
+        "explicit reason.\n"
+        "BACKLOG (FMC-D-027): when `backlog` is present in the user payload, it lists deferred S2/S3 findings tagged with "
+        "a milestone. You MAY pull an item into a mission when your plan reaches its milestone; S3 ideas never create a "
+        "mission by themselves and you are never obliged to drain the backlog.\n"
         "COMMAND ALLOWLIST (D-1): All oracle, final_oracle, and rehearsal_checks commands MUST be individual safe commands "
         "(pnpm/npm/node/python3/pytest/vitest/docker compose|ps/git status|diff|rev-parse) WITHOUT shell chaining "
         "(&&, ||, ;, |, redirects, subshells, curl, rm, or reading .env*). Shared Docker stack: use 'fmc-local' (db+redis only).\n"
@@ -157,6 +170,7 @@ def build_reviewer_plan_prompts(
         '    "id": "M...",\n'
         '    "title": "...",\n'
         '    "status": "Ready",\n'
+        '    "phase": {"id": "P1", "title": "...", "gates_version": 1, "gates": [{"id": "G1", "description": "...", "commands": []}]},\n'
         '    "criterion_version": 1,\n'
         '    "criteria": {"c1": "...", "c2": "..."},\n'
         '    "rehearsal_checks": [\n'
@@ -187,7 +201,10 @@ def build_reviewer_plan_prompts(
     user_payload: dict[str, Any] = {
         "completed_missions": completed_missions,
         "current_repo_tree": repo_tree_summary,
+        "active_phases": active_phases or [],
     }
+    if backlog_md:
+        user_payload["backlog"] = backlog_md
     if validation_feedback:
         user_payload["schema_validation_errors_to_fix"] = validation_feedback
     return sys_prompt, json.dumps(user_payload, ensure_ascii=False, indent=2)

@@ -266,13 +266,85 @@ def _resolve_audit_card_model(
     return str(first["model"]), str(first["family"])
 
 
+_PHASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_phase_block(phase: Any) -> list[str]:
+    """Validate the optional FMC-D-027 `phase` block (exit gates for the WHOLE phase)."""
+    errors: list[str] = []
+    if not isinstance(phase, dict):
+        return ["phase block must be a dict"]
+    pid = str(phase.get("id") or "").strip()
+    if not pid or not _PHASE_ID_RE.match(pid):
+        errors.append(f"phase id invalid (allowed [A-Za-z0-9._-], got {pid!r})")
+    if not str(phase.get("title") or "").strip():
+        errors.append("phase missing non-empty 'title'")
+    gv = phase.get("gates_version")
+    if not isinstance(gv, int) or isinstance(gv, bool) or gv < 1:
+        errors.append("phase missing integer gates_version >= 1")
+    gates = phase.get("gates")
+    if not isinstance(gates, list) or not gates:
+        errors.append("phase missing non-empty 'gates' list")
+        return errors
+    seen: set[str] = set()
+    for g in gates:
+        if not isinstance(g, dict):
+            errors.append("phase gate must be a dict")
+            continue
+        gid = str(g.get("id") or "").strip()
+        if not gid:
+            errors.append("phase gate missing 'id'")
+            continue
+        if gid in seen:
+            errors.append(f"duplicate phase gate id '{gid}'")
+        seen.add(gid)
+        if not str(g.get("description") or "").strip():
+            errors.append(f"phase gate '{gid}' missing non-empty 'description'")
+        cmds = g.get("commands")
+        if cmds is None:
+            continue
+        if not isinstance(cmds, list):
+            errors.append(f"phase gate '{gid}' commands must be a list")
+            continue
+        for cmd in cmds:
+            if str(cmd).strip():
+                try:
+                    validate_safe_command(str(cmd))
+                except ValueError as exc:
+                    errors.append(f"phase gate '{gid}' unsafe command: {exc}")
+    return errors
+
+
+def load_active_phases(repo_root: Path) -> list[dict[str, Any]]:
+    """Load open phase records from docs/phases/*.json (created by the engine at phase start)."""
+    phases_dir = Path(repo_root) / "docs" / "phases"
+    out: list[dict[str, Any]] = []
+    if not phases_dir.is_dir():
+        return out
+    for path in sorted(phases_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and str(data.get("status", "open")) == "open":
+            out.append(data)
+    return out
+
+
 def validate_mission(
     mission: dict[str, Any],
     models_cfg: dict[str, Any],
     roles_cfg: dict[str, Any] | None = None,
     enforce_executable_contract: bool = False,
+    require_phase: bool = False,
+    active_phase: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """Validate mission contract invariants and compute ready/held card states."""
+    """Validate mission contract invariants and compute ready/held card states.
+
+    FMC-D-027: an optional `phase` block (exit gates) is shape-checked whenever
+    present; with require_phase=True a mission MUST declare it when no open phase
+    exists in docs/phases/ (phase start), and may omit it while continuing one.
+    """
     errors: list[str] = []
     mission_status = mission.get("status", "Draft")
     must_be_executable = enforce_executable_contract or mission_status != "Draft"
@@ -304,6 +376,13 @@ def validate_mission(
     if must_be_executable:
         if not isinstance(rehearsal, list) or not rehearsal:
             errors.append("mission missing non-empty 'rehearsal_checks'")
+
+    # FMC-D-027: phase exit gates (shape-checked whenever present; required at phase start)
+    phase_block = mission.get("phase")
+    if phase_block is not None:
+        errors.extend(validate_phase_block(phase_block))
+    elif must_be_executable and require_phase and active_phase is None:
+        errors.append("mission must declare 'phase' block: no open phase in docs/phases/ (FMC-D-027)")
 
     cards = mission.get("cards", [])
     if not cards:
@@ -717,18 +796,76 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
     assert any("final_oracle unsafe command" in e for e in u_errs), u_errs
     assert any("card 'K1' unsafe oracle command" in e for e in u_errs), u_errs
 
-    print("self-test: PASS (roles/globs, concurrency cap, Draft status, cross-family audit/arbiter, escalation cap=3, overlap, 'all', D-1 command allowlist)")
+    # FMC-D-027: phase exit gates — valid block, declaration at phase start, unsafe gate command
+    phase_ok = {
+        **sample_ok,
+        "phase": {
+            "id": "P1",
+            "title": "Walking Skeleton & Ledger Core",
+            "gates_version": 1,
+            "gates": [
+                {"id": "G1", "description": "M1 and M2 accepted", "commands": []},
+                {"id": "G2", "description": "full suite green", "commands": ["pnpm test", "pnpm typecheck"]},
+            ],
+        },
+    }
+    ph_errs, _ = validate_mission(
+        phase_ok, models_cfg, roles_cfg, enforce_executable_contract=True,
+        require_phase=True, active_phase=None,
+    )
+    assert not ph_errs, ph_errs
+    # Phase start (no open phase) without a phase block MUST fail
+    ph_errs2, _ = validate_mission(
+        sample_ok, models_cfg, roles_cfg, enforce_executable_contract=True,
+        require_phase=True, active_phase=None,
+    )
+    assert any("must declare 'phase' block" in e for e in ph_errs2), ph_errs2
+    # Continuing an open phase without a phase block is allowed
+    active_p1 = {"id": "P1", "status": "open"}
+    ph_errs3, _ = validate_mission(
+        sample_ok, models_cfg, roles_cfg, enforce_executable_contract=True,
+        require_phase=True, active_phase=active_p1,
+    )
+    assert not any("must declare 'phase' block" in e for e in ph_errs3), ph_errs3
+    # Malformed gates: missing gates_version, duplicate gate id, unsafe gate command
+    phase_bad = {
+        **sample_ok,
+        "phase": {
+            "id": "P1",
+            "title": "Bad phase",
+            "gates": [
+                {"id": "G1", "description": "x", "commands": ["pnpm test"]},
+                {"id": "G1", "description": "dup", "commands": ["echo hi && cat .env"]},
+            ],
+        },
+    }
+    ph_errs4, _ = validate_mission(phase_bad, models_cfg, roles_cfg)
+    assert any("gates_version" in e for e in ph_errs4), ph_errs4
+    assert any("duplicate phase gate id 'G1'" in e for e in ph_errs4), ph_errs4
+    assert any("phase gate 'G1' unsafe command" in e for e in ph_errs4), ph_errs4
+
+    print(
+        "self-test: PASS (roles/globs, concurrency cap, Draft status, cross-family audit/arbiter, escalation cap=3, "
+        "overlap, 'all', D-1 command allowlist, FMC-D-027 phase exit gates)"
+    )
     return 0
 
 
 def _load_all_missions(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> tuple[list[str], list[tuple[str, str, list[dict[str, Any]]]]]:
     errs_all: list[str] = []
     missions_data: list[tuple[str, str, list[dict[str, Any]]]] = []
+    active_phases = load_active_phases(ROOT)
+    active = active_phases[0] if active_phases else None
     if MISSIONS_DIR.exists():
         for path in sorted(MISSIONS_DIR.glob("*.json")):
             mission = load_json(path)
             errs, enriched = validate_mission(
-                mission, models_cfg, roles_cfg, enforce_executable_contract=True
+                mission,
+                models_cfg,
+                roles_cfg,
+                enforce_executable_contract=True,
+                require_phase=True,
+                active_phase=active,
             )
             if errs:
                 errs_all.extend(f"({path.name}): {e}" for e in errs)
@@ -764,7 +901,14 @@ def main() -> int:
     missions_data: list[tuple[str, str, list[dict[str, Any]]]] = []
     if args.validate_mission:
         mission = load_json(args.validate_mission)
-        errs, enriched = validate_mission(mission, models_cfg, roles_cfg)
+        active_phases = load_active_phases(ROOT)
+        errs, enriched = validate_mission(
+            mission,
+            models_cfg,
+            roles_cfg,
+            require_phase=True,
+            active_phase=(active_phases[0] if active_phases else None),
+        )
         if errs:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)

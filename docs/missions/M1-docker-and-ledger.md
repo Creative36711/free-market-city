@@ -14,6 +14,8 @@
 
 ## Контекст и зависимости
 
+- Фаза: `P1` — exit-гейты зафиксированы блоком `phase` в
+  `M1-docker-and-ledger.json` (`gates_version: 1`, см. `FMC-D-027`).
 - Принятые правила и blueprint-ы:
   - `docs/architecture/TECH-STACK.md` (`FMC-D-005`)
   - `docs/architecture/LEDGER-BLUEPRINT.md` (`FMC-D-016`, `FMC-D-017`, `FMC-D-019`, `FMC-D-020`, `FMC-D-023`)

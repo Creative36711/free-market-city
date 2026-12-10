@@ -26,7 +26,8 @@ from openrouter import (  # noqa: E402
     LLMResult,
     OpenRouterClient,
 )
-from orchestrator import load_json  # noqa: E402
+from orchestrator import load_active_phases, load_json, validate_mission  # noqa: E402
+from prompts import build_reviewer_plan_prompts  # noqa: E402
 
 
 def _init_temp_git_repo(tmp_dir: Path) -> Path:
@@ -41,6 +42,23 @@ def _init_temp_git_repo(tmp_dir: Path) -> Path:
     (repo / "AGENTS.md").write_text("# Test Repo\n", encoding="utf-8")
     (repo / "docs" / "product").mkdir(parents=True, exist_ok=True)
     (repo / "docs" / "product" / "PHASES.md").write_text("# Phases\nM1: demo\n", encoding="utf-8")
+    # FMC-D-027: seed one open phase so existing tests model "continuing the active phase"
+    (repo / "docs" / "phases").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "phases" / "P0.json").write_text(
+        json.dumps(
+            {
+                "id": "P0",
+                "title": "Seeded active phase for tests",
+                "gates_version": 1,
+                "gates": [{"id": "G1", "description": "seed gate", "commands": []}],
+                "status": "open",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
     return repo
@@ -991,6 +1009,113 @@ def test_audit_hardening_d1_d2_d6_d7_d9(models_cfg: dict[str, Any], roles_cfg: d
     assert any("drift" in x for x in d_issues), d_issues
 
 
+def test_phase_exit_gates_declared_persisted_and_validated(
+    models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
+) -> None:
+    """FMC-D-027: phase block declared by Reviewer -> persisted to docs/phases/, P0 superseded."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+
+        # Fixture seeds exactly one open phase (P0)
+        active = load_active_phases(repo)
+        assert len(active) == 1 and active[0]["id"] == "P0", active
+
+        # Plan prompt exposes the phase-gate schema and passes active phases through
+        sys_p, usr_p = build_reviewer_plan_prompts(
+            repo, "# Phases\n", "AGENTS.md", [], roles_cfg=roles_cfg, active_phases=active
+        )
+        assert "PHASE EXIT GATES" in sys_p
+        assert '"active_phases"' in usr_p
+
+        # Unit: require_phase semantics — no open phase + no block fails, block itself validates
+        no_block, _ = validate_mission(
+            {"id": "M-X", "status": "Ready", "criteria": {"c1": "x"},
+             "rehearsal_checks": [{"id": "R1", "command": "python3 --version", "mode": "ready-now"}],
+             "final_oracle": ["python3 --version"],
+             "cards": [{"id": "K1", "role": "bootstrap_workspace_engineer", "covers": ["c1"],
+                        "depends_on": [], "allowed_paths": ["apps/worker/**"], "prompt": "p",
+                        "oracle": ["python3 --version"], "negative_case": "n", "status": "Queued"}]},
+            models_cfg, roles_cfg, enforce_executable_contract=True,
+            require_phase=True, active_phase=None,
+        )
+        assert any("must declare 'phase' block" in e for e in no_block), no_block
+
+        mission = {
+            "id": "M-PHASE-1",
+            "title": "Open phase P1 with exit gates",
+            "status": "Ready",
+            "phase": {
+                "id": "P1",
+                "title": "Walking Skeleton & Ledger Core",
+                "gates_version": 1,
+                "gates": [
+                    {"id": "G1", "description": "M1 accepted", "commands": []},
+                    {"id": "G2", "description": "suite green", "commands": ["python3 --version"]},
+                ],
+            },
+            "criteria": {"c1": "phase opens"},
+            "rehearsal_checks": [
+                {"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}
+            ],
+            "final_oracle": ["python3 --version"],
+            "cards": [
+                {
+                    "id": "K1",
+                    "kind": "executor",
+                    "role": "bootstrap_workspace_engineer",
+                    "tier": "cheap",
+                    "covers": ["c1"],
+                    "depends_on": [],
+                    "allowed_paths": ["apps/worker/**"],
+                    "oracle": ["python3 --version"],
+                    "negative_case": "missing stub fails oracle",
+                    "prompt": "Create worker stub",
+                    "status": "Queued",
+                }
+            ],
+        }
+
+        def handler(c: dict[str, Any]) -> dict[str, Any]:
+            if c["role"] == "executor":
+                return {
+                    "status": "ready_for_oracle",
+                    "files": [{"path": "apps/worker/stub.py", "content": "# stub\n"}],
+                }
+            if c["role"] == "auditor":
+                return {"verdict": "pass", "blocking_findings": []}
+            if c["role"] == "reviewer_final":
+                return {"verdict": "ACCEPTED", "summary_for_owner": "Фаза открыта, гейты записаны."}
+            raise AssertionError(f"Unexpected role {c['role']}")
+
+        client = MockClient(models_cfg, handler)
+        eng = OrchestratorEngine(
+            repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client, mode="production"
+        )
+        out = eng.run_single_mission(mission=mission)
+        assert out.status == STATUS_ACCEPTED_WAIT_OWNER, out.summary
+
+        # Phase gates persisted on the mission branch and committed (anti-retrofit)
+        p1_path = repo / "docs" / "phases" / "P1.json"
+        assert p1_path.exists(), "phase record must be persisted to docs/phases/"
+        p1 = json.loads(p1_path.read_text(encoding="utf-8"))
+        assert p1["id"] == "P1" and p1["status"] == "open"
+        assert p1["gates_version"] == 1 and len(p1["gates"]) == 2
+        p0 = json.loads((repo / "docs" / "phases" / "P0.json").read_text(encoding="utf-8"))
+        assert p0["status"] == "superseded" and p0["superseded_by"] == "P1"
+        log = subprocess.run(
+            ["git", "log", "--oneline"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout
+        assert "chore(phase): open P1" in log
+
+        # Idempotent re-persist (resume path): no duplicate commit
+        before = len(log.splitlines())
+        eng._persist_phase_block(mission)
+        log2 = subprocess.run(
+            ["git", "log", "--oneline"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout
+        assert len(log2.splitlines()) == before, "identical re-persist must not create a commit"
+
+
 def main() -> int:
     models_cfg = load_json(ORCH_DIR / "models.json")
     roles_cfg = load_json(ORCH_DIR / "roles.json")
@@ -1006,13 +1131,14 @@ def main() -> int:
     test_auditor_cannot_bypass_reviewer_to_owner(models_cfg, roles_cfg)
     test_branch_safety_delete_paths_audit_diff_resume_and_truncation(models_cfg, roles_cfg)
     test_audit_hardening_d1_d2_d6_d7_d9(models_cfg, roles_cfg)
+    test_phase_exit_gates_declared_persisted_and_validated(models_cfg, roles_cfg)
     print(
-        "test_engine: PASS (12/12 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "test_engine: PASS (13/13 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
         "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
         "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
         "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor, "
         "protected main safety + delete_paths + A1 real diff + --no-batch + --resume + length truncation + "
-        "D-1/D-2/D-6/D-7/D-9)"
+        "D-1/D-2/D-6/D-7/D-9, FMC-D-027 phase exit gates persist)"
     )
     return 0
 

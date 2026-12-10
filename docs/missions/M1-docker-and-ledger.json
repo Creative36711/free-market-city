@@ -3,6 +3,33 @@
   "title": "Docker-стек и Ledger-ядро",
   "status": "Draft",
   "criterion_version": 2,
+  "phase": {
+    "id": "P1",
+    "title": "Walking Skeleton & Ledger Core",
+    "gates_version": 1,
+    "gates": [
+      {
+        "id": "G1",
+        "description": "M1 и M2 — статус Accepted (или явно вынесены решением Владельца)",
+        "commands": []
+      },
+      {
+        "id": "G2",
+        "description": "Чистый checkout: docker compose up -d --wait, pnpm typecheck, pnpm test, pnpm build — все rc 0",
+        "commands": [
+          "docker compose up -d --wait",
+          "pnpm typecheck",
+          "pnpm test",
+          "pnpm build"
+        ]
+      },
+      {
+        "id": "G3",
+        "description": "Микро-тест 0.5 проведён, evidence зафиксирован в docs/evidence/",
+        "commands": []
+      }
+    ]
+  },
   "criteria": {
     "c1": "Docker Compose (PostgreSQL 16 + Redis) + idempotent DB migrations + regions(parent_id, tier)",
     "c2": "Pure integer fee/treasury-surplus/referral math (FMC-D-023) & conservation invariant in packages/domain",

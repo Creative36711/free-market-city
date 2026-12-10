@@ -268,6 +268,21 @@ class OpenRouterClient:
                 if t.get(fk):
                     checks.append((f"dev_tiers.{tier_name}.{fk}", str(t[fk]), False, None, None))
 
+        # FMC-D-027 external phase-end auditor
+        pa = tiers.get("phase_auditor") or {}
+        if pa.get("primary"):
+            checks.append(
+                (
+                    "dev_tiers.phase_auditor.primary",
+                    str(pa["primary"]),
+                    bool(pa.get("prefer_batch_50pct")),
+                    pa.get("est_batch_input_per_1m_usd"),
+                    pa.get("est_batch_output_per_1m_usd"),
+                )
+            )
+        if pa.get("fallback"):
+            checks.append(("dev_tiers.phase_auditor.fallback", str(pa["fallback"]), False, None, None))
+
         for rk, rule in (tiers.get("audit_cross_family") or {}).items():
             is_batch = bool(rule.get("prefer_batch_50pct"))
             if rule.get("primary"):
