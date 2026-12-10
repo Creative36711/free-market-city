@@ -24,6 +24,7 @@ if str(ORCH_DIR) not in sys.path:
 
 from openrouter import OpenRouterClient, extract_json_payload  # noqa: E402
 from orchestrator import (  # noqa: E402
+    load_active_phases,
     render_html_board,
     resolve_arbiter_model,
     resolve_card_routing,
@@ -256,6 +257,75 @@ class OrchestratorEngine:
         p.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return p
 
+    def _persist_phase_block(self, mission: dict[str, Any]) -> None:
+        """FMC-D-027: persist phase exit gates to docs/phases/<id>.json at phase start (anti-retrofit).
+
+        A new phase declaration supersedes any other open phase (single active phase invariant).
+        Idempotent on resume: identical open record -> no write, no commit.
+        """
+        phase = mission.get("phase")
+        if not isinstance(phase, dict):
+            return
+        pid = str(phase.get("id") or "").strip()
+        if not pid:
+            return
+        phases_dir = self.repo_root / "docs" / "phases"
+        phases_dir.mkdir(parents=True, exist_ok=True)
+        record = dict(phase)
+        record["status"] = str(phase.get("status") or "open")
+        changed: list[str] = []
+        for other in sorted(phases_dir.glob("*.json")):
+            if other.name == f"{pid}.json":
+                continue
+            try:
+                data = json.loads(other.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if str(data.get("status", "open")) == "open":
+                data["status"] = "superseded"
+                data["superseded_by"] = pid
+                other.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                changed.append(other.name)
+        target = phases_dir / f"{pid}.json"
+        if target.exists():
+            try:
+                existing = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                existing = None
+            if (
+                isinstance(existing, dict)
+                and existing.get("gates_version") == record.get("gates_version")
+                and existing.get("gates") == record.get("gates")
+                and str(existing.get("status", "open")) == "open"
+            ):
+                if not changed:
+                    return  # already persisted (resume)
+                target = None  # only superseded files changed
+        if target is not None:
+            target.write_text(
+                json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            changed.append(f"{pid}.json")
+        if not changed:
+            return
+        rc_add, out_add = run_cmd(["git", "add", "--", "docs/phases"], self.repo_root)
+        if rc_add != 0:
+            raise RuntimeError(f"git add docs/phases failed: {out_add}")
+        rc_c, out_c = run_cmd(
+            [
+                "git",
+                "commit",
+                "-m",
+                f"chore(phase): open {pid} - exit gates v{record.get('gates_version', 1)}",
+            ],
+            self.repo_root,
+        )
+        if rc_c != 0:
+            raise RuntimeError(f"git commit phase gates failed: {out_c}")
+        self.log(f"[{pid}] exit gates persisted: docs/phases/{pid}.json")
+
     def _write_owner_report(
         self,
         mission: dict[str, Any],
@@ -325,6 +395,9 @@ class OrchestratorEngine:
         phases_path = self.repo_root / "docs" / "product" / "PHASES.md"
         phases_doc = phases_path.read_text(encoding="utf-8") if phases_path.exists() else ""
         _, tree_out = run_cmd(["git", "ls-files"], self.repo_root)
+        active_phases = load_active_phases(self.repo_root)
+        backlog_path = self.repo_root / "docs" / "product" / "BACKLOG.md"
+        backlog_md = backlog_path.read_text(encoding="utf-8") if backlog_path.exists() else ""
         validation_feedback = ""
         for _ in range(2):
             sys_p, user_p = build_reviewer_plan_prompts(
@@ -334,6 +407,8 @@ class OrchestratorEngine:
                 completed_missions,
                 roles_cfg=self.roles_cfg,
                 validation_feedback=validation_feedback,
+                active_phases=active_phases,
+                backlog_md=backlog_md[:6000],
             )
             models, _, _, _ = self._pick_models_for_role("reviewer")
             res = self.client.invoke(
@@ -353,7 +428,12 @@ class OrchestratorEngine:
                 validation_feedback = "Response missing 'mission.cards' dict"
                 continue
             errs, _ = validate_mission(
-                mission, self.models_cfg, self.roles_cfg, enforce_executable_contract=True
+                mission,
+                self.models_cfg,
+                self.roles_cfg,
+                enforce_executable_contract=True,
+                require_phase=True,
+                active_phase=(active_phases[0] if active_phases else None),
             )
             if not errs:
                 return mission
@@ -370,8 +450,14 @@ class OrchestratorEngine:
         """
         mid = str(mission.get("id", "M"))
         for loop in range(1, 4):
+            active = load_active_phases(self.repo_root)
             errs, _ = validate_mission(
-                mission, self.models_cfg, self.roles_cfg, enforce_executable_contract=True
+                mission,
+                self.models_cfg,
+                self.roles_cfg,
+                enforce_executable_contract=True,
+                require_phase=True,
+                active_phase=(active[0] if active else None),
             )
             rehearsal_results: list[dict[str, Any]] = []
             if errs:
@@ -448,6 +534,7 @@ class OrchestratorEngine:
             if isinstance(fix.get("mission"), dict):
                 mission = fix["mission"]
                 state["mission"] = mission
+                self._persist_phase_block(mission)  # Reviewer may have added the phase block here
             else:
                 return False, mission, f"Reviewer could not revise blocked B0: {blocked}"
 
@@ -1078,6 +1165,9 @@ class OrchestratorEngine:
                 "feedback_log": [],
             }
             self._save_state(mid, state)
+
+        # FMC-D-027: persist phase exit gates before B0 (both fresh and resume paths)
+        self._persist_phase_block(mission)
 
         budget_hit = self._check_budget(mid)
         if budget_hit:
