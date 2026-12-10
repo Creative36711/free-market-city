@@ -78,6 +78,21 @@ def validate_models_config(cfg: dict[str, Any]) -> list[str]:
     game_rt = cfg.get("game_runtime", {})
     if "chat_translation_groq" not in game_rt or "ai_worker_openrouter" not in game_rt:
         errors.append("models.json: missing game_runtime sections")
+    # FMC-D-028: optional provider block; when present it must be complete enough to switch safely
+    prov = cfg.get("provider")
+    if prov is not None:
+        if not isinstance(prov, dict):
+            errors.append("models.json: 'provider' must be an object")
+        else:
+            for key in ("name", "base_url", "api_key_env"):
+                val = prov.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"models.json: 'provider.{key}' must be a non-empty string")
+            base_url = str(prov.get("base_url") or "")
+            if base_url and not base_url.startswith("https://"):
+                errors.append("models.json: 'provider.base_url' must use https://")
+            if "batch_supported" in prov and not isinstance(prov["batch_supported"], bool):
+                errors.append("models.json: 'provider.batch_supported' must be a boolean")
     return errors
 
 

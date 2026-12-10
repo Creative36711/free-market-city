@@ -30,6 +30,59 @@ def load_env(repo_root: Path) -> None:
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
+DEFAULT_PROVIDER_NAME = "openrouter"
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_API_KEY_ENV = "OPENROUTER_API_KEY"
+
+
+def resolve_provider_runtime(models_cfg: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (provider_name, base_url, api_key_env) for the active LLM provider (FMC-D-028).
+
+    The provider lives in models.json -> 'provider'. Missing block means OpenRouter, so an
+    older models.json keeps working unchanged.
+    """
+    prov = models_cfg.get("provider") or {}
+    name = str(prov.get("name") or DEFAULT_PROVIDER_NAME).strip() or DEFAULT_PROVIDER_NAME
+    base_url = str(prov.get("base_url") or DEFAULT_BASE_URL).strip().rstrip("/") or DEFAULT_BASE_URL
+    key_env = str(prov.get("api_key_env") or DEFAULT_API_KEY_ENV).strip() or DEFAULT_API_KEY_ENV
+    return name, base_url, key_env
+
+
+def apply_provider_env_overrides(
+    models_cfg: dict[str, Any], env: dict[str, str]
+) -> tuple[dict[str, Any], str, str, str]:
+    """Return (effective_cfg, provider_name, base_url, api_key_env) with env overrides applied.
+
+    LLM_PROVIDER / LLM_BASE_URL allow a one-run provider switch without touching models.json.
+    The Batch API wiring in this client is OpenRouter-specific, so an env switch to any other
+    provider stays sync-only unless the block keeps batch_supported decided by name.
+    """
+    prov = dict(models_cfg.get("provider") or {})
+    env_provider = (env.get("LLM_PROVIDER") or "").strip()
+    env_base = (env.get("LLM_BASE_URL") or "").strip()
+    if env_provider:
+        prov["name"] = env_provider
+        prov["batch_supported"] = env_provider == DEFAULT_PROVIDER_NAME
+        if env_provider == DEFAULT_PROVIDER_NAME:
+            prov["api_key_env"] = DEFAULT_API_KEY_ENV
+    if env_base:
+        prov["base_url"] = env_base
+    effective = {**models_cfg, "provider": prov} if prov else models_cfg
+    name, base_url, key_env = resolve_provider_runtime(effective)
+    return effective, name, base_url, key_env
+
+
+def provider_supports_mode(models_cfg: dict[str, Any], mode: str) -> bool:
+    """'sync-free' mode needs a provider that actually serves a ':free' API tier (OpenRouter only).
+
+    NanoGPT has list-price billing with no free tier, so the mode would silently 404.
+    """
+    if mode != "sync-free":
+        return True
+    name, _, _ = resolve_provider_runtime(models_cfg)
+    return name == DEFAULT_PROVIDER_NAME
+
+
 def extract_json_payload(raw: str) -> dict[str, Any]:
     """Extract a JSON object from raw model output (supports ```json fences)."""
     m = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", raw)
@@ -68,6 +121,10 @@ def truncate_for_context(text: str, max_tokens: int) -> str:
     head = budget_chars // 2
     tail = budget_chars - head
     return text[:head] + "\n...[truncated to respect max_context_tokens]...\n" + text[-tail:]
+
+
+class InsufficientBalanceError(RuntimeError):
+    """HTTP 402 from the provider: no credit left. Never retried, never downgraded (FMC-D-028)."""
 
 
 class BatchSubmitRejectedError(RuntimeError):
@@ -179,9 +236,9 @@ class UsageLedger:
 
 
 class OpenRouterClient:
-    """OpenRouter REST client with sync retries, prompt cache, vision, and Batch API."""
+    """LLM REST client (OpenAI-compatible) with sync retries, prompt cache, vision, and Batch API."""
 
-    BASE_URL = "https://openrouter.ai/api/v1"
+    BASE_URL = DEFAULT_BASE_URL
 
     def __init__(
         self,
@@ -192,9 +249,17 @@ class OpenRouterClient:
         batch_poll_interval_sec: int = 20,
         batch_max_wait_sec: int = 24 * 3600,
         daily_spend_path: Path | None = None,
+        base_url: str | None = None,
+        api_key_env: str = DEFAULT_API_KEY_ENV,
     ) -> None:
         self.api_key = api_key.strip()
         self.models_cfg = models_cfg
+        self.base_url = (base_url or self.BASE_URL).rstrip("/")
+        self.provider_name, _, _ = resolve_provider_runtime(models_cfg)
+        self.api_key_env = api_key_env
+        self.provider_batch_supported = bool(
+            (models_cfg.get("provider") or {}).get("batch_supported", True)
+        )
         self.referer = referer
         self.app_title = app_title
         self.batch_poll_interval_sec = batch_poll_interval_sec
@@ -212,7 +277,7 @@ class OpenRouterClient:
 
     def fetch_models(self) -> list[dict[str, Any]]:
         req = urllib.request.Request(
-            f"{self.BASE_URL}/models",
+            f"{self.base_url}/models",
             headers={"User-Agent": self.app_title},
         )
         with urllib.request.urlopen(req, timeout=25) as resp:
@@ -372,6 +437,9 @@ class OpenRouterClient:
             return False
         if model.endswith(":free"):
             return False
+        # FMC-D-028: fail-closed when the active provider has no wired Batch API (e.g. NanoGPT)
+        if not self.provider_batch_supported:
+            return False
         batch_policy = self.models_cfg.get("batch_policy", {})
         if model in set(batch_policy.get("never_batch_models", [])):
             return False
@@ -461,7 +529,7 @@ class OpenRouterClient:
         timeout_sec: int = 300,
     ) -> LLMResult:
         if not self.api_key:
-            raise RuntimeError("OPENROUTER_API_KEY is empty")
+            raise RuntimeError(f"{self.api_key_env} is empty")
         last_err = "No candidate models"
         for model in models:
             use_cache_ctrl = model.startswith("anthropic/") or model.startswith("google/")
@@ -486,7 +554,7 @@ class OpenRouterClient:
                 if delay:
                     time.sleep(delay)
                 req = urllib.request.Request(
-                    f"{self.BASE_URL}/chat/completions",
+                    f"{self.base_url}/chat/completions",
                     data=body,
                     headers=self._headers(),
                 )
@@ -509,6 +577,11 @@ class OpenRouterClient:
                 except urllib.error.HTTPError as e:
                     txt = e.read().decode("utf-8", "replace")
                     last_err = f"{model} HTTP {e.code}: {txt[:300]}"
+                    if e.code == 402:
+                        # FMC-D-028: out of credit -> Owner decision, never a silent model downgrade
+                        raise InsufficientBalanceError(
+                            f"{self.provider_name} HTTP 402 (insufficient balance): {txt[:300]}"
+                        ) from e
                     if e.code == 400 and use_cache_ctrl:
                         use_cache_ctrl = False
                         payload_obj.pop("provider", None)
@@ -546,7 +619,7 @@ class OpenRouterClient:
         consecutive_net_errs = 0
         while time.time() < deadline:
             poll_req = urllib.request.Request(
-                f"{self.BASE_URL}/batches/{batch_id}",
+                f"{self.base_url}/batches/{batch_id}",
                 headers=self._headers(),
             )
             try:
@@ -576,7 +649,7 @@ class OpenRouterClient:
                 results = data_obj.get("results") or []
                 if not results:
                     res_req = urllib.request.Request(
-                        f"{self.BASE_URL}/batches/{batch_id}/results",
+                        f"{self.base_url}/batches/{batch_id}/results",
                         headers=self._headers(),
                     )
                     with urllib.request.urlopen(res_req, timeout=30) as r_resp:
@@ -630,7 +703,7 @@ class OpenRouterClient:
     ) -> LLMResult:
         """Submit a Batch job and poll until completion. Raises BatchSubmitRejectedError before batch_id exists."""
         if not self.api_key:
-            raise RuntimeError("OPENROUTER_API_KEY is empty")
+            raise RuntimeError(f"{self.api_key_env} is empty")
         custom_id = f"{role}-{card_id}-{int(time.time())}"
         last_submit_err = "No batch model accepted submit"
 
@@ -649,7 +722,7 @@ class OpenRouterClient:
             }
             submit_body = json.dumps(submit_payload).encode("utf-8")
             req = urllib.request.Request(
-                f"{self.BASE_URL}/batches",
+                f"{self.base_url}/batches",
                 data=submit_body,
                 headers=self._headers(),
             )
@@ -659,6 +732,10 @@ class OpenRouterClient:
             except urllib.error.HTTPError as e:
                 txt = e.read().decode("utf-8", "replace")
                 last_submit_err = f"{model} batch submit HTTP {e.code}: {txt[:300]}"
+                if e.code == 402:
+                    raise InsufficientBalanceError(
+                        f"{self.provider_name} batch submit HTTP 402 (insufficient balance): {txt[:300]}"
+                    ) from e
                 if e.code in (400, 404, 429, 500, 502, 503):
                     continue
                 raise BatchSubmitRejectedError(last_submit_err) from e

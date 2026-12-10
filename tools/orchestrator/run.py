@@ -14,7 +14,14 @@ if str(ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(ORCH_DIR))
 
 from engine import OrchestratorEngine  # noqa: E402
-from openrouter import OpenRouterClient, load_env  # noqa: E402
+from openrouter import (  # noqa: E402
+    DEFAULT_PROVIDER_NAME,
+    apply_provider_env_overrides,
+    InsufficientBalanceError,
+    OpenRouterClient,
+    load_env,
+    provider_supports_mode,
+)
 from orchestrator import load_json, validate_models_config, validate_roles_config  # noqa: E402
 from worktree import run_cmd  # noqa: E402
 
@@ -56,7 +63,10 @@ def main() -> int:
         "--mode",
         choices=("production", "sync-free"),
         default="production",
-        help="production = models.json (:batch + sync+cache); sync-free = OpenRouter :free dry-run",
+        help=(
+            "production = models.json (sync+cache, batch when the provider supports it); "
+            "sync-free = OpenRouter :free dry-run only (unavailable on pay-per-use providers)"
+        ),
     )
     ap.add_argument(
         "--no-batch",
@@ -89,15 +99,38 @@ def main() -> int:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    # FMC-D-028: provider comes from models.json -> "provider" (name/base_url/api_key_env);
+    # LLM_PROVIDER / LLM_BASE_URL / LLM_API_KEY override it for a single run.
+    models_cfg, provider_name, provider_base_url, provider_key_env = apply_provider_env_overrides(
+        models_cfg, dict(os.environ)
+    )
+    api_key = os.environ.get("LLM_API_KEY", "").strip() or os.environ.get(provider_key_env, "").strip()
     daily_spend_path = repo_root / ".artifacts" / "orchestrator" / "daily-spend.json"
     client = OpenRouterClient(
         api_key=api_key,
         models_cfg=models_cfg,
         daily_spend_path=daily_spend_path,
+        base_url=provider_base_url,
+        api_key_env=provider_key_env,
     )
 
+    if not provider_supports_mode(models_cfg, args.mode):
+        print(
+            f"ERROR: --mode {args.mode} requires provider '{DEFAULT_PROVIDER_NAME}' (a ':free' API tier); "
+            f"active provider is '{provider_name}'. Use deterministic mocks "
+            f"(python3 tools/orchestrator/test_engine.py) or a capped production smoke run instead.",
+            file=sys.stderr,
+        )
+        return 1
+
     if args.list_free:
+        if provider_name != DEFAULT_PROVIDER_NAME:
+            print(
+                f"ERROR: --list-free only works on '{DEFAULT_PROVIDER_NAME}'; "
+                f"active provider '{provider_name}' has no free tier",
+                file=sys.stderr,
+            )
+            return 1
         free_ids = client.fetch_free_models()
         print(f"Found {len(free_ids)} :free models:")
         for mid in free_ids:
@@ -105,6 +138,12 @@ def main() -> int:
         return 0
 
     if args.verify_models:
+        if provider_name != DEFAULT_PROVIDER_NAME:
+            print(
+                f"NOTE: provider '{provider_name}' catalog may expose a different pricing shape than "
+                "OpenRouter; treat drift/not-found as a hint to re-check ids by hand (FMC-D-028).",
+                file=sys.stderr,
+            )
         issues, rows = client.verify_models_against_live()
         for r in rows:
             est_str = f"cfg=${r['est_in']}/${r['est_out']}" if r["est_in"] is not None else "cfg=fallback"
@@ -123,7 +162,11 @@ def main() -> int:
         return 0
 
     if not api_key:
-        print("ERROR: OPENROUTER_API_KEY is required in env or .env.local", file=sys.stderr)
+        print(
+            f"ERROR: {provider_key_env} is required in env or .env.local (provider='{provider_name}'; "
+            f"LLM_API_KEY overrides it)",
+            file=sys.stderr,
+        )
         return 1
 
     mission = json.loads(args.mission.read_text(encoding="utf-8")) if args.mission else None
@@ -138,11 +181,16 @@ def main() -> int:
         budget_cap_usd=args.budget_usd,
         daily_cap_usd=args.daily_cap_usd,
     )
-    outcome = engine.run_single_mission(
-        mission=mission,
-        completed_missions=args.completed,
-        resume_state=resume_state,
-    )
+    try:
+        outcome = engine.run_single_mission(
+            mission=mission,
+            completed_missions=args.completed,
+            resume_state=resume_state,
+        )
+    except InsufficientBalanceError as exc:
+        print(f"BLOCKED_WAIT_OWNER: provider balance exhausted (HTTP 402): {exc}", file=sys.stderr)
+        print(f"SPENT=${client.ledger.total_cost_usd:.4f}", file=sys.stderr)
+        return 2
     print(f"OUTCOME={outcome.status} MISSION={outcome.mission_id} COST=${outcome.cost_usd:.4f}")
     print(f"SUMMARY: {outcome.summary}")
     if outcome.report_path:

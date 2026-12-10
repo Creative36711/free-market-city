@@ -64,17 +64,31 @@ localhostForwarding=true
 Создайте локальный `.env.local` (строго вне Git — уже в `.gitignore`):
 
 ```dotenv
-# Разработка (оркестратор и агенты)
-OPENROUTER_API_KEY=sk-or-...
+# Разработка (оркестратор и агенты) — провайдер задан в models.json -> provider
+NANO_GPT_API_KEY=...
 DEV_DAILY_CAP_USD=3.00
+
+# Однократный override провайдера без правки models.json (FMC-D-028)
+# LLM_PROVIDER=openrouter
+# LLM_BASE_URL=https://openrouter.ai/api/v1
+# LLM_API_KEY=sk-or-...
 
 # Игровой ранним-тест (понадобится позже, в M5/M7)
 GROQ_API_KEY=gsk_...
 GAME_AI_DAILY_CAP_USD=1.00
 ```
 
-- На стороне кабинета **OpenRouter** обязательно поставьте **Credit limit / Daily cap**,
-  чтобы ни один сбойный цикл не потратил больше заданного дневного бюджета.
+- Провайдер выбирается блоком `provider` в `tools/orchestrator/models.json`
+  (`name` / `base_url` / `api_key_env` / `batch_supported`). Переезд обратно на
+  OpenRouter — правка этого блока, кода не требует (`FMC-D-028`).
+- **На стороне кабинета провайдера** (сейчас NanoGPT) обязательно поставьте
+  **дневной лимит на ключе** (`$` и/или число запросов): локальный ledger —
+  телеметрия, а серверный лимит — реальный стоп-клапан.
+- **Оплата (NanoGPT):** только крипта (минимум `$0.10`, без комиссии, `+3%`
+  бонус, без KYC), **не карта**. Храните на балансе ровно рабочий минимум
+  (`$10` на смоук + M1), а не «на будущее».
+- **HTTP 402 = конец денег:** оркестратор останавливается в
+  `BLOCKED_WAIT_OWNER`, пополнение и решение — за Владельцем.
 - Перед первым запуском агентов обязательно выполните:
   ```powershell
   python tools/orchestrator/orchestrator.py --check
