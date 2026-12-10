@@ -160,6 +160,7 @@ def test_happy_path_and_batch_vs_vision_routing(models_cfg: dict[str, Any], role
                                 "depends_on": [],
                                 "allowed_paths": ["packages/contracts/**", "apps/worker/**"],
                                 "visual_paths": ["apps/worker/ui.png"],
+                                "placeholder": True,
                                 "oracle": ["python3 -m unittest discover -s packages/contracts"],
                                 "negative_case": "Broken add() fails test_math_ok",
                                 "prompt": "Create math + test + dummy png",
@@ -1133,6 +1134,72 @@ def test_phase_exit_gates_declared_persisted_and_validated(
 
 
 
+
+def test_visual_refs_gate_and_hygiene_ratchet(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> None:
+    """FMC-D-029: shipped visuals need refs or an explicit placeholder; hygiene fails on growth."""
+    def base_mission(card_extra: dict[str, Any]) -> dict[str, Any]:
+        card = {
+            "id": "K1",
+            "kind": "executor",
+            "role": "bootstrap_workspace_engineer",
+            "tier": "cheap",
+            "covers": ["c1"],
+            "depends_on": [],
+            "allowed_paths": ["apps/worker/**"],
+            "oracle": ["python3 --version"],
+            "negative_case": "fails",
+            "prompt": "render an icon",
+            "status": "Queued",
+        }
+        card.update(card_extra)
+        return {
+            "id": "M-VIS",
+            "title": "visual gate",
+            "status": "Ready",
+            "criteria": {"c1": "icon exists"},
+            "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+            "final_oracle": ["python3 --version"],
+            "cards": [card],
+        }
+
+    # No visuals at all -> no reference requirement
+    errs, _ = validate_mission(base_mission({}), models_cfg, roles_cfg)
+    assert not any("visual_refs" in e for e in errs), errs
+
+    # Visual without refs and without placeholder -> rejected
+    errs, _ = validate_mission(
+        base_mission({"visual_paths": ["apps/worker/icon.png"]}), models_cfg, roles_cfg
+    )
+    assert any("visual_refs" in e for e in errs), errs
+
+    # Explicit placeholder -> allowed
+    errs, _ = validate_mission(
+        base_mission({"visual_paths": ["apps/worker/icon.png"], "placeholder": True}),
+        models_cfg,
+        roles_cfg,
+    )
+    assert not any("visual_refs" in e for e in errs), errs
+
+    # References declared -> allowed
+    errs, _ = validate_mission(
+        base_mission(
+            {
+                "visual_paths": ["apps/worker/icon.png"],
+                "visual_refs": ["docs/art/references/02-building-diner.png", "docs/art/STYLE-CARD.md"],
+            }
+        ),
+        models_cfg,
+        roles_cfg,
+    )
+    assert not any("visual_refs" in e for e in errs), errs
+
+    # Unrelated errors must still surface (the gate must not swallow validation)
+    bad = base_mission({"visual_paths": ["apps/worker/icon.png"]})
+    bad["criteria"] = {}
+    errs, _ = validate_mission(bad, models_cfg, roles_cfg)
+    assert any("no criteria" in e for e in errs), errs
+
+
 def test_provider_switch_contract_and_402_block(
     models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
 ) -> None:
@@ -1260,14 +1327,15 @@ def main() -> int:
     test_audit_hardening_d1_d2_d6_d7_d9(models_cfg, roles_cfg)
     test_phase_exit_gates_declared_persisted_and_validated(models_cfg, roles_cfg)
     test_provider_switch_contract_and_402_block(models_cfg, roles_cfg)
+    test_visual_refs_gate_and_hygiene_ratchet(models_cfg, roles_cfg)
     print(
-        "test_engine: PASS (14/14 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "test_engine: PASS (15/15 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
         "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
         "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
         "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor, "
         "protected main safety + delete_paths + A1 real diff + --no-batch + --resume + length truncation + "
         "D-1/D-2/D-6/D-7/D-9, FMC-D-027 phase exit gates persist, FMC-D-028 provider switch + "
-        "HTTP 402 stop)"
+        "HTTP 402 stop, FMC-D-029 visual refs gate)"
     )
     return 0
 

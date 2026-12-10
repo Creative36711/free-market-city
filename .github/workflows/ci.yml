@@ -60,7 +60,10 @@ jobs:
         run: |
           python3 -m pip install --quiet pytest
           python3 tools/orchestrator/orchestrator.py --check
-          python3 -m py_compile tools/orchestrator/*.py tools/art/cutout-chromakey.py tools/art/blender_iso_template.py
+          python3 -m py_compile tools/orchestrator/*.py tools/hygiene/*.py tools/art/cutout-chromakey.py tools/art/blender_iso_template.py
+          python3 tools/hygiene/hygiene.py --self-test
+          python3 tools/hygiene/hygiene.py --check
+          python3 -c 'import json; d=json.load(open("tools/hygiene/baseline.json")); assert d.get("findings") is not None, "baseline.json must declare findings"'
           python3 -m pytest -q tools/orchestrator/test_engine.py
           python3 tools/orchestrator/test_engine.py
           python3 tools/art/cutout-chromakey.py --self-test

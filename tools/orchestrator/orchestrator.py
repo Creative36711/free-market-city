@@ -23,6 +23,8 @@ import html
 import json
 import re
 import sys
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -346,6 +348,76 @@ def load_active_phases(repo_root: Path) -> list[dict[str, Any]]:
     return out
 
 
+SKILL_MAX_ACTIVE = 15
+SKILL_REQUIRED_FIELDS = ("name", "version", "verified_at", "verify")
+SKILL_STALE_DAYS = 90
+
+
+def _read_front_matter(path: Path) -> dict[str, str] | None:
+    """Minimal YAML front-matter reader (flat key: value pairs only)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not text.startswith("---"):
+        return None
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return None
+    data: dict[str, str] = {}
+    for line in parts[1].splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        data[key.strip()] = value.strip().strip('"').strip("'")
+    return data
+
+
+def validate_skills_catalog(repo_root: Path) -> tuple[list[str], list[str]]:
+    """Validate skills/ against docs/process/SKILLS.md (FMC-D-029). Returns (errors, notes)."""
+    errors: list[str] = []
+    notes: list[str] = []
+    skills_dir = repo_root / "skills"
+    if not skills_dir.exists():
+        return errors, notes
+    entries = sorted(d for d in skills_dir.iterdir() if d.is_dir() and not d.name.startswith("."))
+    if len(entries) > SKILL_MAX_ACTIVE:
+        errors.append(f"skills: {len(entries)} active skills > cap {SKILL_MAX_ACTIVE}")
+    today = datetime.now(timezone.utc).date()
+    for entry in entries:
+        skill_file = entry / "SKILL.md"
+        if not skill_file.exists():
+            errors.append(f"skills/{entry.name}: missing SKILL.md")
+            continue
+        meta = _read_front_matter(skill_file)
+        if meta is None:
+            errors.append(f"skills/{entry.name}: SKILL.md must start with --- front-matter")
+            continue
+        for field in SKILL_REQUIRED_FIELDS:
+            if not meta.get(field):
+                errors.append(f"skills/{entry.name}: front-matter missing '{field}'")
+        if meta.get("name") and meta["name"] != entry.name:
+            errors.append(f"skills/{entry.name}: front-matter name '{meta['name']}' != directory name")
+        verify_cmd = meta.get("verify", "")
+        if verify_cmd:
+            try:
+                validate_safe_command(verify_cmd)
+            except ValueError as exc:
+                errors.append(f"skills/{entry.name}: verify command not allowed by D-1: {exc}")
+        stamp = meta.get("verified_at", "")
+        if stamp:
+            try:
+                verified = datetime.strptime(stamp, "%Y-%m-%d").date()
+            except ValueError:
+                errors.append(f"skills/{entry.name}: verified_at must be YYYY-MM-DD")
+                continue
+            age = (today - verified).days
+            if age > SKILL_STALE_DAYS:
+                notes.append(f"skills/{entry.name}: verified {age} days ago (>{SKILL_STALE_DAYS}) - re-verify or delete")
+    return errors, notes
+
+
 def validate_mission(
     mission: dict[str, Any],
     models_cfg: dict[str, Any],
@@ -420,6 +492,16 @@ def validate_mission(
         if cid in by_id:
             errors.append(f"duplicate card id '{cid}'")
         by_id[cid] = card
+
+        # FMC-D-029: a shipped visual must point at a reference or be honest about being a placeholder
+        visual_paths = card.get("visual_paths") or []
+        if must_be_executable and visual_paths:
+            visual_refs = card.get("visual_refs") or []
+            if not visual_refs and not card.get("placeholder"):
+                errors.append(
+                    f"card '{cid}' declares visual_paths but neither 'visual_refs' nor 'placeholder': true "
+                    f"(FMC-D-029: no visual work from imagination)"
+                )
 
         is_audit = _is_audit_card(card)
         expected_kind = "audit" if is_audit else "executor"
@@ -859,9 +941,49 @@ def run_self_test(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) -> int:
     assert any("duplicate phase gate id 'G1'" in e for e in ph_errs4), ph_errs4
     assert any("phase gate 'G1' unsafe command" in e for e in ph_errs4), ph_errs4
 
+    # FMC-D-029: visuals need refs or explicit placeholder; skills catalog is enforced
+    vis_base = {
+        "id": "M-VIS-SELFTEST",
+        "status": "Ready",
+        "criteria": {"c1": "icon"},
+        "rehearsal_checks": [{"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}],
+        "final_oracle": ["python3 --version"],
+        "cards": [
+            {
+                "id": "K1",
+                "role": "pixijs_world_ui_engineer",
+                "covers": ["c1"],
+                "depends_on": [],
+                "allowed_paths": ["apps/web/src/**"],
+                "oracle": ["pnpm --filter @fmc/web build"],
+                "negative_case": "broken view fails",
+                "prompt": "icon",
+                "visual_paths": ["apps/web/src/icon.png"],
+                "status": "Queued",
+            }
+        ],
+    }
+    vis_errs, _ = validate_mission(vis_base, models_cfg, roles_cfg)
+    assert any("visual_refs" in e for e in vis_errs), vis_errs
+    vis_ok = json.loads(json.dumps(vis_base))
+    vis_ok["cards"][0]["placeholder"] = True
+    vis_ok_errs, _ = validate_mission(vis_ok, models_cfg, roles_cfg)
+    assert not any("visual_refs" in e for e in vis_ok_errs), vis_ok_errs
+    real_skill_errs, _ = validate_skills_catalog(ROOT)
+    assert not real_skill_errs, real_skill_errs
+    with tempfile.TemporaryDirectory() as td:
+        broken_skills = Path(td) / "skills"
+        (broken_skills / "bad").mkdir(parents=True)
+        (broken_skills / "bad" / "SKILL.md").write_text("# no front-matter\n", encoding="utf-8")
+        (broken_skills / "empty").mkdir(parents=True)
+        bad_skill_errs, _ = validate_skills_catalog(Path(td))
+        assert any("front-matter" in e for e in bad_skill_errs), bad_skill_errs
+        assert any("missing SKILL.md" in e for e in bad_skill_errs), bad_skill_errs
+
     print(
         "self-test: PASS (roles/globs, concurrency cap, Draft status, cross-family audit/arbiter, escalation cap=3, "
-        "overlap, 'all', D-1 command allowlist, FMC-D-027 phase exit gates)"
+        "overlap, 'all', D-1 command allowlist, FMC-D-027 phase exit gates, "
+        "FMC-D-029 visual refs + skills catalog)"
     )
     return 0
 
@@ -935,13 +1057,23 @@ def main() -> int:
         rc = run_self_test(models_cfg, roles_cfg)
         if rc != 0:
             return rc
+        skill_errors, skill_notes = validate_skills_catalog(ROOT)
+        for note in skill_notes:
+            print(f"NOTE {note}", file=sys.stderr)
+        if skill_errors:
+            for e in skill_errors:
+                print(f"ERROR {e}", file=sys.stderr)
+            return 1
         m_errs, loaded = _load_all_missions(models_cfg, roles_cfg)
         if m_errs:
             for e in m_errs:
                 print(f"ERROR {e}", file=sys.stderr)
             return 1
         missions_data = loaded
-        print(f"orchestrator check: PASS (models.json & roles.json valid, {len(missions_data)} mission manifests checked)")
+        print(
+            f"orchestrator check: PASS (models.json & roles.json valid, {len(missions_data)} mission manifests, "
+            f"skills catalog validated)"
+        )
 
     if args.render_board:
         if not missions_data:
