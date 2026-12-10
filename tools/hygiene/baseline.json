@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-10",
+  "policy": "ratchet-down-only",
+  "note": "Baseline shrinks. Committing a larger baseline requires a separate commit explaining why the new junk is intentional (docs/process/HYGIENE.md). Current state: repository is clean, so any finding is a regression.",
+  "findings": []
+}

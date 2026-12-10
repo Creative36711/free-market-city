@@ -62,6 +62,23 @@ external approval (if needed):
 | K1 | c1 | B0 | | | |
 | A1 | all | K1 | read-only/evidence | независимое воспроизведение | `Auditor` (cross-family) |
 
+### Контекст и визуал карточки (`FMC-D-029`)
+
+```json
+{
+  "context_files": ["packages/db/README.md", "docs/architecture/LEDGER-BLUEPRINT.md"],
+  "visual_paths": ["apps/web/public/icons/diner.png"],
+  "visual_refs": ["docs/art/references/02-building-diner.png", "docs/art/STYLE-CARD.md"],
+  "placeholder": false
+}
+```
+
+- `context_files` — **read set**: только эти файлы попадают в промпт исполнителя.
+  Чем меньше список, тем дешевле миссия; хлам на диске не читается автоматически.
+- `visual_paths` — поставляемые визуальные артефакты. Если они есть, обязательны
+  либо `visual_refs` (локальные файлы-якоря), либо `"placeholder": true`.
+  Валидация отвергает карточку без обоих — визуальная работа «наугад» запрещена.
+
 Проверка покрытия до старта: каждый критерий имеет карточку реализации и аудита;
 каждая карточка ссылается только на существующие критерии.
 
