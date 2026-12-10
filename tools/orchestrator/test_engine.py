@@ -1200,6 +1200,110 @@ def test_visual_refs_gate_and_hygiene_ratchet(models_cfg: dict[str, Any], roles_
     assert any("no criteria" in e for e in errs), errs
 
 
+
+def test_skill_capture_costs_nothing_and_needs_second_mission(
+    models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
+) -> None:
+    """FMC-D-030: skills are captured for $0 (no extra call) and curated only on repetition."""
+    # The curator role must exist and must be able to write skills/ (otherwise A is unimplementable)
+    curator = roles_cfg["roles"]["process_curator"]
+    assert "skills/**" in curator["allowed_write_globs"], curator["allowed_write_globs"]
+    assert curator["default_tier"] == "cheap", "curation must never run on an expensive tier"
+
+    mission = {
+        "id": "M-SKILLS",
+        "title": "Skill capture",
+        "status": "Ready",
+        "criteria": {"c1": "ok"},
+        "rehearsal_checks": [
+            {"id": "R1", "criterion": "c1", "command": "python3 --version", "mode": "ready-now"}
+        ],
+        "final_oracle": ["python3 -m unittest discover -s apps/worker"],
+        "cards": [
+            {
+                "id": "K1",
+                "kind": "executor",
+                "role": "bootstrap_workspace_engineer",
+                "tier": "cheap",
+                "covers": ["c1"],
+                "depends_on": [],
+                "allowed_paths": ["apps/worker/**"],
+                "oracle": ["python3 -m unittest discover -s apps/worker"],
+                "negative_case": "no output fails",
+                "prompt": "write a file",
+                "status": "Queued",
+            }
+        ],
+    }
+
+    def handler(c: dict[str, Any]) -> dict[str, Any]:
+        if c["role"] == "executor":
+            return {
+                "status": "ready_for_oracle",
+                "files": [{"path": "apps/worker/x.txt", "content": "hello\n"}],
+                "notes": "wrote file",
+                "skill_candidates": [
+                    {
+                        "slug": "Pytest On PEP 668",
+                        "why": "pytest refused to install; had to run the test file directly",
+                        "commands": ["python3 tools/orchestrator/test_engine.py"],
+                    }
+                ],
+            }
+        if c["role"] == "auditor":
+            return {"verdict": "pass", "blocking_findings": []}
+        if c["role"] == "reviewer_final":
+            return {"verdict": "ACCEPTED", "summary_for_owner": "ok"}
+        raise AssertionError(f"Unexpected role {c['role']}")
+
+    with tempfile.TemporaryDirectory() as td:
+        repo = _init_temp_git_repo(Path(td))
+        client = MockClient(models_cfg, handler)
+        eng = OrchestratorEngine(repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client)
+        calls_before = [c["role"] for c in client.calls]
+        out = eng.run_single_mission(mission=copy.deepcopy(mission))
+        assert out.status == STATUS_ACCEPTED_WAIT_OWNER, out.status
+        # No extra model call for capture: the executor answer was already being produced.
+        assert "skill_curator" not in [c["role"] for c in client.calls], "capture must not call a model"
+        assert [c["role"] for c in client.calls][: len(calls_before)] == calls_before
+        # Nothing else was invoked for capture: same call set as a mission without candidates.
+
+        inbox = eng.skill_inbox_path()
+        assert inbox.exists(), "capture inbox must be written by the engine"
+        data = json.loads(inbox.read_text(encoding="utf-8"))
+        entry = data["candidates"]["pytest-on-pep-668"]
+        assert entry["missions"] == ["M-SKILLS"], entry
+        assert entry["roles"] == ["bootstrap_workspace_engineer"], entry
+        assert entry["commands"] == ["python3 tools/orchestrator/test_engine.py"], entry
+        # One mission is not repetition -> not due. That is the money-saving part.
+        assert entry["needs_curation"] is False, entry
+
+        # Second distinct mission reports the same skill -> now it is due for a cheap card
+        eng._record_skill_candidates(
+            "M-SKILLS-2",
+            "K2",
+            "backend_auth_engineer",
+            {
+                "skill_candidates": [
+                    {"slug": "pytest-on-pep-668", "why": "same trap again", "commands": ["python3 -m pytest -q"]}
+                ]
+            },
+        )
+        data = json.loads(inbox.read_text(encoding="utf-8"))
+        entry = data["candidates"]["pytest-on-pep-668"]
+        assert entry["missions"] == ["M-SKILLS", "M-SKILLS-2"], entry
+        assert entry["needs_curation"] is True, entry
+        assert "python3 -m pytest -q" in entry["commands"], entry
+
+        # Same mission reporting twice must not fake repetition
+        eng2 = OrchestratorEngine(repo_root=repo, models_cfg=models_cfg, roles_cfg=roles_cfg, client=client)
+        eng2._record_skill_candidates(
+            "M-SKILLS", "K1", "bootstrap_workspace_engineer", {"skill_candidates": [{"slug": "pytest-on-pep-668"}]}
+        )
+        data = json.loads(inbox.read_text(encoding="utf-8"))
+        assert data["candidates"]["pytest-on-pep-668"]["missions"] == ["M-SKILLS", "M-SKILLS-2"]
+
+
 def test_provider_switch_contract_and_402_block(
     models_cfg: dict[str, Any], roles_cfg: dict[str, Any]
 ) -> None:
@@ -1328,14 +1432,15 @@ def main() -> int:
     test_phase_exit_gates_declared_persisted_and_validated(models_cfg, roles_cfg)
     test_provider_switch_contract_and_402_block(models_cfg, roles_cfg)
     test_visual_refs_gate_and_hygiene_ratchet(models_cfg, roles_cfg)
+    test_skill_capture_costs_nothing_and_needs_second_mission(models_cfg, roles_cfg)
     print(
-        "test_engine: PASS (15/15 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
+        "test_engine: PASS (16/16 end-to-end & regression scenarios: 1-mission stop, batch/vision routing, "
         "B0 block, feedback->Reviewer, escalation+claim-freeze+3rd-family Arbiter, HARD_BLOCKED cap=3, "
         "scope guard, empty-diff/final_oracle guard, cross-family audit + need_files + DEV_DAILY_CAP_USD, "
         "Claude temperature omission + zero-double-spend batch, Reviewer sovereignty over Auditor, "
         "protected main safety + delete_paths + A1 real diff + --no-batch + --resume + length truncation + "
         "D-1/D-2/D-6/D-7/D-9, FMC-D-027 phase exit gates persist, FMC-D-028 provider switch + "
-        "HTTP 402 stop, FMC-D-029 visual refs gate)"
+        "HTTP 402 stop, FMC-D-029 visual refs gate, FMC-D-030 free skill capture + repetition threshold)"
     )
     return 0
 

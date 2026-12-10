@@ -66,6 +66,18 @@ class RunOutcome:
         return 1
 
 
+def _slugify(value: str) -> str:
+    """kebab-case a candidate name; empty string means 'not usable'."""
+    value = value.strip().lower()
+    out: list[str] = []
+    for ch in value:
+        if ch.isalnum():
+            out.append(ch)
+        elif out and out[-1] != "-":
+            out.append("-")
+    return "".join(out).strip("-")[:64]
+
+
 class OrchestratorEngine:
     """Deterministic state machine driving Reviewer, Executors, Auditors, and Arbiter."""
 
@@ -440,6 +452,80 @@ class OrchestratorEngine:
             validation_feedback = "; ".join(errs)
         raise ValueError(f"Reviewer plan failed validation: {validation_feedback}")
 
+    SKILL_INBOX_MIN_MISSIONS = 2
+
+    def skill_inbox_path(self) -> Path:
+        return self.state_dir / "skills-inbox.json"
+
+    def _load_skill_inbox(self) -> dict[str, Any]:
+        path = self.skill_inbox_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"schema": 1, "candidates": {}}
+        if not isinstance(data, dict):
+            return {"schema": 1, "candidates": {}}
+        if not isinstance(data.get("candidates"), dict):
+            data["candidates"] = {}
+        data["schema"] = 1
+        return data
+
+    def _record_skill_candidates(
+        self, mission_id: str, card_id: str, role: str, payload: dict[str, Any]
+    ) -> list[str]:
+        """FMC-D-030: capture skill candidates for $0.
+
+        The executor only OPTIONALLY adds a `skill_candidates` array to the JSON answer it
+        already returns, so this costs a few dozen output tokens and triggers no extra model
+        call, no extra card and no extra mission. Nothing is written to `skills/` here: a
+        candidate becomes a curation card only when the SAME skill is reported by two
+        different missions, which is the mechanical version of "after 2-3 manual runs".
+        """
+        raw = payload.get("skill_candidates")
+        if not isinstance(raw, list) or not raw:
+            return []
+        data = self._load_skill_inbox()
+        bucket: dict[str, Any] = data["candidates"]
+        due: list[str] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            slug = _slugify(str(item.get("slug") or item.get("name") or ""))
+            if not slug:
+                continue
+            entry = bucket.setdefault(
+                slug,
+                {"slug": slug, "why": "", "commands": [], "missions": [], "cards": [], "roles": []},
+            )
+            why = str(item.get("why") or item.get("trigger") or "").strip()
+            if why and not entry.get("why"):
+                entry["why"] = why[:600]
+            for cmd in item.get("commands") or []:
+                cmd = str(cmd).strip()[:300]
+                if cmd and cmd not in entry["commands"]:
+                    entry["commands"].append(cmd)
+            if str(mission_id) not in entry["missions"]:
+                entry["missions"].append(str(mission_id))
+            tag = f"{mission_id}:{card_id}"
+            if tag not in entry["cards"]:
+                entry["cards"].append(tag)
+            if role and role not in entry["roles"]:
+                entry["roles"].append(role)
+            entry["needs_curation"] = len(entry["missions"]) >= self.SKILL_INBOX_MIN_MISSIONS
+            if entry["needs_curation"]:
+                due.append(slug)
+        try:
+            self.skill_inbox_path().parent.mkdir(parents=True, exist_ok=True)
+            self.skill_inbox_path().write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            self.log(f"[{mission_id}] skill capture skipped (inbox not writable): {exc}")
+            return []
+        if due:
+            self.log(f"[{mission_id}] skills due for curation: {sorted(set(due))}")
+        return due
+
     def _run_b0_rehearsal(
         self, mission: dict[str, Any], state: dict[str, Any]
     ) -> tuple[bool, dict[str, Any], str]:
@@ -738,6 +824,9 @@ class OrchestratorEngine:
                         if inner_step > internal_repairs + feedback_hops + read_hops:
                             raise
                         continue
+
+                    # FMC-D-030: capture discovered env knowledge ($0, no extra call)
+                    self._record_skill_candidates(mid, cid, str(card.get("role", "")), payload)
 
                     # Read-only repo inspection hop (up to 2)
                     if payload.get("status") == "need_files" and read_hops < 2:

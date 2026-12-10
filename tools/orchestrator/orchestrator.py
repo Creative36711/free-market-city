@@ -348,6 +348,41 @@ def load_active_phases(repo_root: Path) -> list[dict[str, Any]]:
     return out
 
 
+SKILL_INBOX_MIN_MISSIONS = 2
+
+
+def skills_inbox_path(repo_root: Path) -> Path:
+    return repo_root / ".artifacts" / "orchestrator" / "skills-inbox.json"
+
+
+def summarize_skills_inbox(repo_root: Path) -> list[dict[str, Any]]:
+    """FMC-D-030: read the $0 capture inbox and flag which candidates are due for curation."""
+    path = skills_inbox_path(repo_root)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    candidates = data.get("candidates") if isinstance(data, dict) else None
+    if not isinstance(candidates, dict):
+        return []
+    rows = []
+    for slug, entry in sorted(candidates.items()):
+        if not isinstance(entry, dict):
+            continue
+        missions = [str(m) for m in entry.get("missions") or []]
+        rows.append(
+            {
+                "slug": slug,
+                "why": str(entry.get("why") or ""),
+                "commands": [str(c) for c in entry.get("commands") or []],
+                "missions": missions,
+                "roles": [str(r) for r in entry.get("roles") or []],
+                "due": len(missions) >= SKILL_INBOX_MIN_MISSIONS,
+            }
+        )
+    return rows
+
+
 SKILL_MAX_ACTIVE = 15
 SKILL_REQUIRED_FIELDS = ("name", "version", "verified_at", "verify")
 SKILL_STALE_DAYS = 90
@@ -1012,6 +1047,11 @@ def _load_all_missions(models_cfg: dict[str, Any], roles_cfg: dict[str, Any]) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="FreeMarket City local deterministic orchestrator")
+    parser.add_argument(
+        "--skills-inbox",
+        action="store_true",
+        help="Print captured skill candidates (FMC-D-030); exit 1 if any is due for a cheap process_curator card",
+    )
     parser.add_argument("--check", action="store_true", help="Validate models.json, roles.json and mission manifests")
     parser.add_argument("--self-test", action="store_true", help="Run built-in orchestrator invariant tests")
     parser.add_argument("--validate-mission", type=Path, help="Validate a single mission JSON manifest")
@@ -1053,10 +1093,37 @@ def main() -> int:
         missions_data.append((mission.get("id", args.validate_mission.stem), mission.get("status", "Draft"), enriched))
         print(f"mission '{args.validate_mission}': PASS ({len(enriched)} cards)")
 
+    if args.skills_inbox:
+        rows = summarize_skills_inbox(ROOT)
+        if not rows:
+            print(f"skills-inbox: empty ({skills_inbox_path(ROOT).relative_to(ROOT)}) - nothing captured yet")
+        else:
+            print(f"{'slug':32s} {'missions':8s} {'roles':24s} status")
+            for row in rows:
+                status = "DUE for curation" if row["due"] else "watching"
+                print(f"{row['slug'][:32]:32s} {len(row['missions']):<8d} {','.join(row['roles'])[:24]:24s} {status}")
+                if row["why"]:
+                    print(f"    why: {row['why'][:160]}")
+                if row["commands"]:
+                    print(f"    commands: {'; '.join(row['commands'][:3])[:200]}")
+        due = [r["slug"] for r in rows if r["due"] and not (ROOT / "skills" / r["slug"] / "SKILL.md").exists()]
+        if due:
+            print(f"skills-inbox: {len(due)} candidate(s) due for a cheap process_curator card: {due}")
+            return 1
+        print("skills-inbox: no candidate due")
+        return 0
+
     if args.check:
         rc = run_self_test(models_cfg, roles_cfg)
         if rc != 0:
             return rc
+        for row in summarize_skills_inbox(ROOT):
+            if row["due"] and not (ROOT / "skills" / row["slug"] / "SKILL.md").exists():
+                print(
+                    f"NOTE skills-inbox: '{row['slug']}' reported by {len(row['missions'])} missions "
+                    f"({', '.join(row['missions'][:3])}) - due for a cheap process_curator card (FMC-D-030)",
+                    file=sys.stderr,
+                )
         skill_errors, skill_notes = validate_skills_catalog(ROOT)
         for note in skill_notes:
             print(f"NOTE {note}", file=sys.stderr)

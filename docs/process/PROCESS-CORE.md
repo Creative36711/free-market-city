@@ -1,6 +1,6 @@
 # Граница «ядро процесса / профиль проекта»
 
-Версия 1.0 · 2026-12-10 · `FMC-D-029`.
+Версия 1.1 · 2026-12-10 · `FMC-D-029`, `FMC-D-030`.
 
 **Зачем этот документ.** Этот репозиторий — рабочий проект FreeMarket City, а **не**
 шаблон: он будет разрабатываться дальше, и превращать его в «болванку для
@@ -21,7 +21,8 @@
 | Процесс: регламент, чек-лист ревью, шаблон выхода из фазы, шаблон миссии | `docs/process/{LOCAL-WORKFLOW,REVIEW-CHECKLIST,PHASE-EXIT-TEMPLATE,MISSION-TEMPLATE}.md` |
 | Правила скиллов, референсов, гигиены, внешних сервисов | `docs/process/{SKILLS,VISUAL-REFERENCES,HYGIENE,EXTERNAL-SERVICES}.md` |
 | Шаблон стилевой карточки, шаблон реестра ассетов | `docs/process/STYLE-CARD-TEMPLATE.md`, `docs/art/ASSET-REGISTRY.md` |
-| Формат скиллов и пример | `skills/README.md`, `skills/repo-checks/SKILL.md` |
+| Формат скиллов + протокол захвата (`skill_candidates` → инбокс → порог повторения) | `skills/README.md`, `skills/repo-checks/SKILL.md`, `docs/process/SKILLS.md` |
+| Роль `process_curator` (пример реализации) и подкоманда `--skills-inbox` | `tools/orchestrator/{roles.json,orchestrator.py}` |
 | CI-контур процесса | `.github/workflows/ci.yml` (шаги, не зависящие от домена) |
 
 ## Профиль проекта (переписывается всегда)

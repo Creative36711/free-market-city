@@ -307,8 +307,12 @@ def build_executor_prompts(
         '  "delete_paths": ["optional/relative/path/to/remove"],\n'
         '  "read_paths": ["optional if status=need_files"],\n'
         '  "notes": "short summary",\n'
-        '  "feedback": {"kind": "question|proposal|spec_conflict", "message": "...", "blocking": false}\n'
+        '  "feedback": {"kind": "question|proposal|spec_conflict", "message": "...", "blocking": false},\n'
+        '  "skill_candidates": [{"slug": "kebab-case", "why": "env fact/flag/gotcha NOT in the prompt", "commands": ["exact command"]}]\n'
         "}"
+        "\n\n`skill_candidates` is optional. Use it when you had to DISCOVER environment-specific knowledge "
+        "(a flag, a workaround, a trap that cost you attempts). Do NOT write skills yourself and do NOT repeat "
+        "general engineering advice - curation is a separate cheap card (FMC-D-030). Omit the field otherwise."
         + f"\n\n=== MISSION & CARD SPEC ===\n{stable_spec}\n\n=== STABLE CONTEXT ===\n{context_blob}",
         max_context_tokens,
     )
